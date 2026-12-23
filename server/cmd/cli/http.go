@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/tim72117/tripace/internal/model"
@@ -25,17 +27,22 @@ func newHTTPClient(base string) *httpClient {
 }
 
 func (c *httpClient) do(method, path string, body any) (map[string]any, error) {
-	var r io.Reader
-	if body != nil {
-		b, _ := json.Marshal(body)
-		r = bytes.NewReader(b)
+	if body == nil {
+		return c.doRaw(method, path, "", nil)
 	}
-	req, err := http.NewRequest(method, c.base+path, r)
+	b, _ := json.Marshal(body)
+	return c.doRaw(method, path, "application/json", bytes.NewReader(b))
+}
+
+// doRaw 是 do 的底層:body 與 Content-Type 由呼叫端決定(例如 multipart 上傳原圖),
+// 帶 JWT、解析 JSON 回應的行為與 do 相同。
+func (c *httpClient) doRaw(method, path, contentType string, body io.Reader) (map[string]any, error) {
+	req, err := http.NewRequest(method, c.base+path, body)
 	if err != nil {
 		return nil, err
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	// /internal/* 現在需要有效的 JWT(見 server internalAuth middleware),
 	// 讀本機登入時存下的 token(見 token.go)。讀不到就代表還沒登入——
@@ -325,19 +332,47 @@ func (c *httpClient) blogProfileGet() (any, error) {
 	return c.do("GET", "/v1/blog/profile", nil)
 }
 
-// blogPhotoUploadURL/Complete/Retry/List/Focal/Delete 對齊
+// blogPhotoUpload/Complete/Retry/List/Focal/Delete 對齊
 // POST/GET/PATCH/DELETE /v1/blog/photos(見
 // server/internal/api/blog_photo.go)。這組指令刻意不走
 // /internal/maintenance/*——跟 content-page 系列不同,圖片上傳本來就是
 // 一般登入使用者在網頁上編輯文章時會呼叫的功能,身份固定是「登入者
 // 自己」,不支援、也不需要 content-page 系列的 -official 身份切換。
-// note 是選填的上傳當下備註(見 server/internal/api/blog_photo.go
-// handleBlogPhotoUploadURL 的完整說明),空字串代表不設定。
-func (c *httpClient) blogPhotoUploadURL(contentType, note string) (any, error) {
-	return c.do("POST", "/v1/blog/photos/upload-url", map[string]any{
-		"contentType": contentType,
-		"note":        note,
-	})
+//
+// blogPhotoUpload 經後端上傳原圖(POST /v1/blog/photos,multipart:note 在前、file 在後),
+// 回傳 {photoId, publicUrl}。檔案用 io.Pipe 串流送出,不整個讀進記憶體;格式由後端依檔頭
+// 判斷,不需要呼叫端指定 Content-Type。note 是選填的上傳當下備註,空字串代表不設定。
+func (c *httpClient) blogPhotoUpload(filePath, note string) (map[string]any, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("讀取檔案失敗: %w", err)
+	}
+	defer f.Close()
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		err := func() error {
+			if note != "" {
+				if err := mw.WriteField("note", note); err != nil {
+					return err
+				}
+			}
+			part, err := mw.CreateFormFile("file", filepath.Base(filePath))
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(part, f); err != nil {
+				return err
+			}
+			return mw.Close()
+		}()
+		_ = pw.CloseWithError(err)
+	}()
+	res, err := c.doRaw("POST", "/v1/blog/photos", mw.FormDataContentType(), pr)
+	// 請求提早失敗(例如未登入)時,讓寫入端的 goroutine 結束,不卡在 pipe 上。
+	_ = pr.CloseWithError(io.ErrClosedPipe)
+	return res, err
 }
 
 // sync(2026-10 新增,見 server/internal/api/blog_photo.go
@@ -392,36 +427,6 @@ func (c *httpClient) blogPhotoRating(photoID string, rating *int) (any, error) {
 func (c *httpClient) blogPhotoDelete(photoID string) error {
 	_, err := c.do("DELETE", "/v1/blog/photos/"+url.PathEscape(photoID), nil)
 	return err
-}
-
-// blogPhotoPutFile 把本機檔案直接 PUT 到 pre-signed URL(uploadUrl)——
-// 不是走 c.do(),理由:pre-signed URL 本身已經在簽章裡編碼了授權資訊
-// (GCS IAM Credentials API SignBlob),不需要、也不應該額外帶我方的
-// Authorization: Bearer JWT header(GCS 看不懂、也不需要這個 header);
-// c.do() 強制加 JWT header 的設計是給打我方 /internal/、/v1 API 用的,
-// 這裡上傳目的地是 GCS,是完全不同的對象。Content-Type 必須與
-// blogPhotoUploadURL 簽發時傳入的 contentType 一致,否則 GCS 會拒絕
-// (pre-signed URL 的簽章通常綁定了 Content-Type)。
-func blogPhotoPutFile(uploadURL, contentType, filePath string) error {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return fmt.Errorf("讀取檔案失敗: %w", err)
-	}
-	req, err := http.NewRequest(http.MethodPut, uploadURL, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", contentType)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("上傳失敗,GCS 回應 %d: %s", resp.StatusCode, string(body))
-	}
-	return nil
 }
 
 // rateLimitList 對齊 GET /internal/maintenance/rate-limits(見

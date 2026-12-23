@@ -54,12 +54,25 @@ var knownRoutePatterns = []*regexp.Regexp{
 	// 對應路由與 web/src/blog/BlogArticlePage.tsx 的完整說明)——取代原本
 	// 固定的 /demo/theme-page demo 路徑。
 	regexp.MustCompile(`^/u/[^/]+/[^/]+$`),
+	// /u/:handle:作者頁(該作者已發布文章列表);/blog:部落格首頁(跨作者
+	// 最新文章)。兩者與 /blog/photos 並存、互不影響(各自 $ 錨定,
+	// /blog 不會吃掉 /blog/photos,/u/:handle 也不會吃掉 /u/:handle/:slug)。
+	regexp.MustCompile(`^/u/[^/]+$`),
+	regexp.MustCompile(`^/blog$`),
 	// /blog/photos:部落客圖片管理頁(2026-10 新增,見
 	// web/src/blog/PhotoManagerPage.tsx 的完整說明)——需要登入才能實際
 	// 使用,但路由本身跟 /app 等既有頁面一樣不攔截訪客(頁面內部
 	// 自行判斷 isGuest 顯示登入表單),故訪客直接造訪這個網址時,前端
 	// router 本身仍要能接手渲染,不能被這裡擋成 404。
 	regexp.MustCompile(`^/blog/photos$`),
+	// /app/blog、/app/blog/:slug:2026-10 新增,使用者明確要求「部落格
+	// 頁面給獨立路由」,見 web/src/App.tsx 對應路由與
+	// web/src/planning/member/desktop/Content.tsx 網址同步邏輯的完整
+	// 說明——只對 blog/blog-editor 這兩個 panelMode 重新引入網址驅動,
+	// 放在下面 /app(/[^/]+)? 這個單層相容路由前面,理由同該相容路由本身
+	// 的既有註解(表達意圖,不依賴清單順序本身的比對規則——這份清單本來
+	// 就是逐一嘗試比對,不是像 React Router 那樣有特異度排序)。
+	regexp.MustCompile(`^/app/blog(/[^/]+)?$`),
 	regexp.MustCompile(`^/app(/[^/]+)?$`),
 	// /dev/layouts:開發用的版型目錄頁(2026-10 新增,見
 	// web/src/blog/LayoutGalleryPage.tsx 的完整說明)——陳列
@@ -133,6 +146,7 @@ func staticHandler(st *store.Store) http.Handler {
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setNoFrameHeaders(w, r.URL.Path)
 		// /sitemap.xml:靜態檔加上資料庫裡已發佈的行程詳情頁(見 sitemap.go)。
 		// 內嵌檔案不存在(開發機 placeholder)時 serveSitemap 回傳 false,走下面原本的流程。
 		if r.URL.Path == "/sitemap.xml" && serveSitemap(w, sub, st) {
@@ -159,4 +173,18 @@ func staticHandler(st *store.Store) http.Handler {
 		body := applySEOMeta(indexHTML, r.URL.Path, st)
 		w.Write(body)
 	})
+}
+
+// noFramePaths:會讓已登入使用者按下「允許/核准」的頁面,不准被其他網站用 iframe 嵌入,
+// 避免被疊上誘導按鈕騙點(clickjacking)把帳號權限授給別人。
+var noFramePaths = []string{"/oauth/consent", "/cli-auth"}
+
+func setNoFrameHeaders(w http.ResponseWriter, path string) {
+	for _, p := range noFramePaths {
+		if path == p || strings.HasPrefix(path, p+"/") {
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+			return
+		}
+	}
 }

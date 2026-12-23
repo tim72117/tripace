@@ -40,7 +40,7 @@ tripace 的部落格文章／主題介紹頁內容（`content_pages` 表，前�
 
 **圖片一律用 `photoId` 引用，不要寫檔名或外部網址。** `photoId` 對應 `uploaded_photos.id`（例如 `upf_8ccaad9837ce`），渲染時前端才會把它展開成當下有效的實際網址（原圖被替換也不會壞連結）。
 
-- 先用 CLI 上傳圖片拿到 `photoId`：`tripace-cli blog-photo upload -file 路徑 -content-type image/jpeg -note "場景描述"` （見 `tripace-cli` skill 的 `blog-photo` 子命令）。
+- 先用 CLI 上傳圖片拿到 `photoId`：`tripace-cli blog-photo upload -file 路徑 -note "場景描述"` （見 `tripace-cli` skill 的 `blog-photo` 子命令）。
 - 上傳後用 `blog-photo list` 查目前有哪些圖片可用，`note` 欄位是之前標注過的場景描述，拿不準哪張圖拍了什麼時，用 `Read` 工具直接開縮圖網址看內容，不要憑檔名或上傳順序亂猜。
 - **絕對不要**用舊版的 `file: "IMG_xxxx.webp"` 這種固定檔名欄位——這個欄位已被 `photoId` 取代，渲染端完全不認得 `file`，圖片會顯示不出來（這是赤崁・府城那篇文章實際踩過的坑，6 個 gallery、28 張照片全部因此失效）。
 
@@ -114,6 +114,8 @@ tripace 的部落格文章／主題介紹頁內容（`content_pages` 表，前�
 - `items` 裡每張圖各自可以有自己的 `caption`/`focal`，跟外層的 `caption`（整組共用說明）是分開的兩回事。
 
 ### `stop` — 站點卡片
+
+> **編輯器現況**：網頁版文章編輯器（`ArticleEditor`）目前只支援段落/圖片/圖組三種區塊；站點卡片 widget 與左側地圖尚未實作（規劃中），要用 `stop` 區塊得透過 CLI 寫入。
 
 逐站介紹行程（像兩日遊、散策路線）用的卡片，帶編號圓圈、資訊框、斜體語氣補充句——這整套視覺樣式（編號圓圈顏色、資訊框邊框、斜體引言呈現方式）固定寫在 CSS 裡，**這裡只需要決定資料結構，不需要也無法在內容 JSON 裡調整這些視覺細節**。
 

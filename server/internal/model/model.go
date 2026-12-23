@@ -246,14 +246,35 @@ type PhotoVariant struct {
 // 是該使用者的 UserID。json 加 omitempty——既有城市介紹頁的內容不該
 // 在 API 回應裡多一個空字串欄位,維持跟改動前一致的回應形狀。
 type ContentPage struct {
-	ID        string    `json:"id"`
-	OwnerID   string    `json:"ownerId,omitempty"`
-	Slug      string    `json:"slug"`
-	Content   string    `json:"-"`
-	Status    string    `json:"status"`
-	UpdatedBy string    `json:"updatedBy,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	ID      string `json:"id"`
+	OwnerID string `json:"ownerId,omitempty"`
+	Slug    string `json:"slug"`
+	// Title(2026-10 新增)——從 Content JSON 的 title 欄位抽出來額外
+	// 存放的一份快取,寫入時由 store.CreateContentPage/
+	// UpdateContentPageContent 自動解析 content 填入(見該二方法的完整
+	// 說明),不需要呼叫端(CLI/發文介面)額外傳這個欄位。存在的
+	// 理由:列表類端點(見 ListContentPagesByOwner)需要顯示文章標題,
+	// 但不該為此每次都把整份 content 傳輸/解析一次——這是一個查詢效能
+	// 優化用的反正規化欄位,不是真正的資料來源(真正的資料來源永遠是
+	// Content 裡的 title,這個欄位只是它的唯讀快照)。
+	Title     string `json:"title,omitempty"`
+	Content   string `json:"-"`
+	Status    string `json:"status"`
+	UpdatedBy string `json:"updatedBy,omitempty"`
+	// PublishedAt 不進 JSON(MarshalJSON 也不輸出),維持既有回應形狀;
+	// 只供公開端點取用,對外請用 EffectivePublishedAt。
+	PublishedAt *time.Time `json:"-"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	UpdatedAt   time.Time  `json:"updatedAt"`
+}
+
+// EffectivePublishedAt 回傳對外顯示的發布時間;舊資料 PublishedAt 為
+// null 時退回 CreatedAt。
+func (t ContentPage) EffectivePublishedAt() time.Time {
+	if t.PublishedAt != nil {
+		return *t.PublishedAt
+	}
+	return t.CreatedAt
 }
 
 // ItineraryPage——範例行程內容(對齊「AI 排過的主題行程展示」構想,見

@@ -50,11 +50,12 @@ func schemaCheckTargets() []any {
 	return []any{
 		&userRow{}, &tripRow{}, &entryRow{}, &memberLink{}, &publicLinkRow{},
 		&cliAuthSessionRow{},
-		&attractionRow{}, &contentPageRow{}, &itineraryPageRow{}, &blogProfileRow{}, &uploadedPhotoRow{}, &photoVariantRow{}, &photoCacheRow{}, &placeDetailsCacheRow{},
+		&attractionRow{}, &contentPageRow{}, &itineraryPageRow{}, &blogProfileRow{}, &blogLiveDraftRow{}, &uploadedPhotoRow{}, &photoVariantRow{}, &photoCacheRow{}, &placeDetailsCacheRow{},
 		&googlePlacePhotoRow{}, &photoAssetRow{},
 		&apiRequestLogRow{}, &geoAPICallLogRow{}, &geoCacheLogRow{}, &geoRateLimitRow{},
 		&geoFieldMaskRow{}, &geoSettingRow{}, &planAiChatMessageRow{},
 		&partnerRow{}, &campaignRow{}, &adPlanRow{},
+		&oauthClientRow{}, &oauthAuthRequestRow{}, &oauthRefreshTokenRow{},
 	}
 }
 

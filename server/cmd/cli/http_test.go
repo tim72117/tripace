@@ -251,3 +251,57 @@ func assertReq(t *testing.T, got *capturedReq, method, path string) {
 		t.Errorf("Authorization = %q，預期 %q", got.auth, "Bearer tok_test")
 	}
 }
+
+// TestHTTPClient_blogPhotoUpload_multipart經後端上傳原圖 驗證 CLI 以 multipart 打
+// POST /v1/blog/photos,note 在 file 前,檔案內容完整送出且帶 JWT。
+func TestHTTPClient_blogPhotoUpload_multipart經後端上傳原圖(t *testing.T) {
+	type seen struct {
+		method, path, auth string
+		fields             []string
+		note, file         string
+	}
+	var got seen
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.method, got.path, got.auth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		mr, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		for {
+			p, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			b, _ := io.ReadAll(p)
+			got.fields = append(got.fields, p.FormName())
+			if p.FormName() == "note" {
+				got.note = string(b)
+			} else {
+				got.file = string(b)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"photoId":"upf_1","publicUrl":"https://x/y.jpg"}`))
+	}))
+	t.Cleanup(srv.Close)
+	withToken(t, srv.URL, "tok")
+
+	path := filepath.Join(t.TempDir(), "a.jpg")
+	if err := os.WriteFile(path, []byte("\xff\xd8\xffjpeg-body"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := newHTTPClient(srv.URL).blogPhotoUpload(path, "基山街入口")
+	if err != nil {
+		t.Fatalf("blogPhotoUpload: %v", err)
+	}
+	if res["photoId"] != "upf_1" {
+		t.Fatalf("回應不符: %v", res)
+	}
+	if got.method != "POST" || got.path != "/v1/blog/photos" || got.auth != "Bearer tok" {
+		t.Fatalf("請求不符: %+v", got)
+	}
+	if strings.Join(got.fields, ",") != "note,file" || got.note != "基山街入口" || got.file != "\xff\xd8\xffjpeg-body" {
+		t.Fatalf("multipart 內容不符: %+v", got)
+	}
+}

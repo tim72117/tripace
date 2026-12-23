@@ -60,6 +60,9 @@ type objectStore interface {
 	// 上傳用)。簽章同 photostorage.objectStore.writeObject,理由相同:
 	// 這裡也不需要串流讀寫以外的額外行為。
 	writeObject(ctx context.Context, objectName, contentType string, data []byte) error
+	// writeObjectStream 從 r 串流寫入 objectName(經後端上傳原圖用,不先整個讀進記憶體)。
+	// r 讀取失敗時不得留下寫到一半的物件。
+	writeObjectStream(ctx context.Context, objectName, contentType string, r io.Reader) error
 	// deleteObject 刪除 objectName,物件不存在時回傳
 	// storage.ErrObjectNotExist(呼叫端 Delete 依這個哨兵值判斷是否視為
 	// 冪等成功,見該方法的說明)——簽章與語意比照
@@ -143,6 +146,23 @@ func (s *gcsObjectStore) writeObject(ctx context.Context, objectName, contentTyp
 		w.ContentType = contentType
 	}
 	if _, err := w.Write(data); err != nil {
+		_ = w.Close()
+		return err
+	}
+	return w.Close()
+}
+
+func (s *gcsObjectStore) writeObjectStream(ctx context.Context, objectName, contentType string, r io.Reader) error {
+	// 讀取來源失敗時先取消 ctx 再 Close:GCS Writer 在 ctx 取消後 Close 不會提交物件,
+	// 不會留下截斷的原圖。
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	w := s.client.Bucket(s.bucket).Object(objectName).NewWriter(ctx)
+	if contentType != "" {
+		w.ContentType = contentType
+	}
+	if _, err := io.Copy(w, r); err != nil {
+		cancel()
 		_ = w.Close()
 		return err
 	}
@@ -278,6 +298,8 @@ type MemoryObjectStore struct {
 	// 見 DeletePhoto 的完整說明),而不是「刪除整個操作直接失敗、什麼
 	// 都沒刪到」這種沒有鑑別度的測試情境。key 是 objectName。
 	DeleteErrForObject map[string]error
+	// WriteErr 讓測試模擬 GCS 寫入失敗(套用到 writeObject 與 writeObjectStream)。
+	WriteErr error
 }
 
 // NewMemoryObjectStore 建立一個空的 MemoryObjectStore。
@@ -307,6 +329,9 @@ func (m *MemoryObjectStore) readObject(_ context.Context, objectName string) ([]
 }
 
 func (m *MemoryObjectStore) writeObject(_ context.Context, objectName, _ string, data []byte) error {
+	if m.WriteErr != nil {
+		return m.WriteErr
+	}
 	// 複製一份存進 map——避免呼叫端之後修改傳入的 slice 底層陣列時,
 	// 意外影響到已經「寫入」的內容(真正的 GCS 寫入也是獨立的一份
 	// 資料,不會跟呼叫端共用記憶體)。
@@ -314,6 +339,18 @@ func (m *MemoryObjectStore) writeObject(_ context.Context, objectName, _ string,
 	copy(cp, data)
 	m.Objects[objectName] = cp
 	return nil
+}
+
+func (m *MemoryObjectStore) writeObjectStream(ctx context.Context, objectName, contentType string, r io.Reader) error {
+	if m.WriteErr != nil {
+		return m.WriteErr
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		// 比照 GCS 實作:來源讀取失敗不留下物件。
+		return err
+	}
+	return m.writeObject(ctx, objectName, contentType, data)
 }
 
 func (m *MemoryObjectStore) deleteObject(_ context.Context, objectName string) error {
@@ -365,6 +402,10 @@ func extFromContentType(contentType string) string {
 		return ".webp"
 	case "image/gif":
 		return ".gif"
+	case "image/heic":
+		return ".heic"
+	case "image/heif":
+		return ".heif"
 	default:
 		return ".jpg"
 	}
@@ -447,6 +488,31 @@ func (u *SignedUploader) DownloadOriginal(ctx context.Context, originalURL strin
 		return nil, err
 	}
 	return u.store.readObject(ctx, objectName)
+}
+
+// UploadOriginal 把原圖從 r 串流寫進 GCS 的 user-uploads/{ownerID}/{隨機id}{副檔名}
+// (路徑規則同 SignUploadURL,見 originalObjectName),回傳公開網址與物件路徑。
+// 經後端上傳原圖用(POST /v1/blog/photos):後端用自己的 GCS 憑證(ADC)寫入,
+// 不需要簽發 pre-signed URL,也就不需要 GCS_SERVICE_ACCOUNT_EMAIL / SignBlob 權限。
+// contentType 由呼叫端依檔頭判斷後傳入,不信任瀏覽器回報的值。
+func (u *SignedUploader) UploadOriginal(ctx context.Context, ownerID, contentType string, r io.Reader) (publicURL, objectName string, err error) {
+	if u.bucket == "" {
+		return "", "", ErrNoBucket
+	}
+	objectName, _ = originalObjectName(ownerID, contentType)
+	if err := u.store.writeObjectStream(ctx, objectName, contentType, r); err != nil {
+		return "", "", fmt.Errorf("上傳原圖失敗: %w", err)
+	}
+	return u.store.publicURL(objectName), objectName, nil
+}
+
+// DeleteObject 刪除單一物件,不存在視為成功——UploadOriginal 寫入後建立資料庫
+// 記錄失敗時,呼叫端用來清掉剛寫入的原圖,不留下孤兒物件。
+func (u *SignedUploader) DeleteObject(ctx context.Context, objectName string) error {
+	if u.bucket == "" {
+		return nil
+	}
+	return u.deleteObjectIdempotent(ctx, objectName)
 }
 
 // UploadVariant 把 resize 完成的衍生版本位元組上傳到 GCS 的
@@ -539,4 +605,28 @@ func (u *SignedUploader) objectNameFromPublicURL(publicURL string) (string, erro
 		return "", fmt.Errorf("photoupload: %q 不是這個 bucket 底下的物件網址", publicURL)
 	}
 	return strings.TrimPrefix(publicURL, prefix), nil
+}
+
+// SniffOriginalContentType 依檔頭判斷原圖格式,回傳 MIME type;不是允許的格式回空字串。
+// 經後端上傳原圖時用這個結果決定 Content-Type 與副檔名,不信任瀏覽器回報的值,
+// 避免把任意內容以圖片類型寫進公開 bucket。允許 JPEG、PNG、WebP、HEIC、HEIF;
+// head 至少要有 12 bytes 才能判斷 WebP/HEIC。
+func SniffOriginalContentType(head []byte) string {
+	switch {
+	case len(head) >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF:
+		return "image/jpeg"
+	case len(head) >= 8 && string(head[:8]) == "\x89PNG\r\n\x1a\n":
+		return "image/png"
+	case len(head) >= 12 && string(head[:4]) == "RIFF" && string(head[8:12]) == "WEBP":
+		return "image/webp"
+	case len(head) >= 12 && string(head[4:8]) == "ftyp":
+		// ISO BMFF:第 8~12 byte 是 major brand。
+		switch string(head[8:12]) {
+		case "heic", "heix", "hevc", "hevx", "heim", "heis":
+			return "image/heic"
+		case "mif1", "msf1", "heif":
+			return "image/heif"
+		}
+	}
+	return ""
 }

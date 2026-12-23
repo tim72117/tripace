@@ -395,6 +395,15 @@ func main() {
 	mux.Handle("/v1/", srv.Routes())
 	mux.Handle("/internal/", srv.Routes())
 	mux.Handle("/health", srv.Routes())
+	// 遠端 MCP:OAuth 授權伺服器與 /mcp 轉接(見 internal/api/oauth.go)。
+	// 逐一列出精確路徑——/oauth/consent 是前端核准頁,要留給下方的 SPA。
+	for _, p := range []string{
+		"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server",
+		"/oauth/register", "/oauth/authorize", "/oauth/token", "/mcp",
+	} {
+		mux.Handle(p, srv.Routes())
+	}
 	// /onagent/ — onagent 平台 BackendDispatch 主動打過來的端點,見
 	// internal/api/onagent_dispatch.go 開頭說明。跟上面三個前綴一樣要明確
 	//轉給 srv.Routes(),否則會落到下方 staticHandler()的 SPA fallback

@@ -2,6 +2,8 @@
 // handbook 構想頁 /ideas/product-direction-5-publishing-tool(原產品方向腦力激盪文件)「發文工具
 // 產品線」、store.uploadedPhotoRow/photoVariantRow 的完整說明):
 //
+//  0. POST /v1/blog/photos——經後端上傳原圖(multipart),網頁與 CLI 目前都走這支;
+//     下面的 upload-url 暫時保留給已部署的舊版前端。
 //  1. POST /v1/blog/photos/upload-url——簽發 pre-signed PUT URL,讓
 //     使用者瀏覽器端直接把原圖上傳到 GCS,不經過我方 server 轉傳一次
 //     完整的圖片位元組。
@@ -31,9 +33,12 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"log"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -108,6 +113,155 @@ func (s *Server) handleBlogPhotoUploadURL(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// originalUploadMaxBytes——經後端上傳原圖的單張上限。手機原圖(含 HEIC)多在 2~10MB,
+// 25MB 留足餘裕,又低於 Cloud Run 單一請求 32MB 的上限。
+const originalUploadMaxBytes = 25 << 20
+
+// originalUploadRequestMaxBytes——整個 multipart 請求的上限,多留 1MB 給邊界字串與 note 欄位。
+const originalUploadRequestMaxBytes = originalUploadMaxBytes + 1<<20
+
+// originalNoteMaxBytes——上傳時附帶 note 欄位的上限。
+const originalNoteMaxBytes = 4 << 10
+
+var errOriginalTooLarge = errors.New("原圖超過大小上限")
+
+// maxSizeReader 讀超過 max bytes 時回傳 errOriginalTooLarge,讓串流寫入中途失敗、不提交物件。
+type maxSizeReader struct {
+	r    io.Reader
+	read int64
+	max  int64
+}
+
+func (m *maxSizeReader) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	m.read += int64(n)
+	if m.read > m.max {
+		return n, errOriginalTooLarge
+	}
+	return n, err
+}
+
+// handleBlogPhotoOriginalUpload 處理 POST /v1/blog/photos——經後端上傳原圖
+// (multipart/form-data:file 欄位為原圖,選填 note 欄位),寫進 GCS 後建立一筆
+// pending 記錄,回傳 {photoId, publicUrl}。之後的縮圖上傳(variants/{kind})與
+// complete 跟 upload-url 流程完全相同。
+//
+// 跟 upload-url(瀏覽器直傳 GCS)的差別:後端用自己的 GCS 憑證寫入,不需要簽發
+// pre-signed URL,所以不需要 GCS_SERVICE_ACCOUNT_EMAIL / IAM SignBlob 權限,本機與
+// 正式環境寫入方式一致。upload-url 暫時保留給已部署的舊版前端。
+//
+// 原圖串流寫進 GCS,不先整個讀進記憶體。格式依檔頭判斷(見
+// photoupload.SniffOriginalContentType),不信任瀏覽器回報的 Content-Type。
+// 先寫 GCS 再建資料庫記錄;建記錄失敗就刪掉剛寫的物件,不留下卡在 pending 的記錄。
+func (s *Server) handleBlogPhotoOriginalUpload(w http.ResponseWriter, r *http.Request) {
+	user := s.userFor(r)
+	if s.isGuestUser(user) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "請先登入才能上傳圖片")
+		return
+	}
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "multipart/form-data" {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "請用 multipart/form-data 上傳原圖")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, originalUploadRequestMaxBytes)
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "無法解析上傳內容")
+		return
+	}
+
+	var note, publicURL, objectName string
+	gotFile := false
+	// fail 回應錯誤前,先清掉這次已經寫進 GCS 的原圖。
+	fail := func(status int, code, msg string) {
+		if objectName != "" {
+			if err := s.blogPhotoUploader.DeleteObject(context.Background(), objectName); err != nil {
+				log.Printf("handleBlogPhotoOriginalUpload: 清除原圖失敗 object=%s: %v", objectName, err)
+			}
+		}
+		writeErr(w, status, code, msg)
+	}
+	tooLarge := func(err error) bool {
+		var mbe *http.MaxBytesError
+		return errors.Is(err, errOriginalTooLarge) || errors.As(err, &mbe)
+	}
+
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			if tooLarge(err) {
+				fail(http.StatusRequestEntityTooLarge, "too_large", "原圖超過 25MB 上限")
+				return
+			}
+			fail(http.StatusBadRequest, "invalid_input", "無法解析上傳內容")
+			return
+		}
+		switch part.FormName() {
+		case "note":
+			b, err := io.ReadAll(io.LimitReader(part, originalNoteMaxBytes+1))
+			if err != nil {
+				fail(http.StatusBadRequest, "invalid_input", "無法讀取 note")
+				return
+			}
+			if len(b) > originalNoteMaxBytes {
+				fail(http.StatusBadRequest, "invalid_input", "note 過長")
+				return
+			}
+			note = string(b)
+		case "file":
+			if gotFile {
+				fail(http.StatusBadRequest, "invalid_input", "一次只能上傳一張原圖")
+				return
+			}
+			gotFile = true
+			br := bufio.NewReaderSize(part, 512)
+			head, _ := br.Peek(16)
+			contentType := photoupload.SniffOriginalContentType(head)
+			if contentType == "" {
+				fail(http.StatusBadRequest, "unsupported_type", "只接受 JPEG、PNG、WebP、HEIC、HEIF 圖片")
+				return
+			}
+			publicURL, objectName, err = s.blogPhotoUploader.UploadOriginal(r.Context(), user.ID, contentType,
+				&maxSizeReader{r: br, max: originalUploadMaxBytes})
+			if err != nil {
+				objectName = "" // 寫入失敗不會留下物件
+				switch {
+				case errors.Is(err, photoupload.ErrNoBucket):
+					fail(http.StatusServiceUnavailable, "upload_disabled", "圖片上傳功能目前未啟用")
+				case tooLarge(err):
+					fail(http.StatusRequestEntityTooLarge, "too_large", "原圖超過 25MB 上限")
+				default:
+					// 內部錯誤(bucket、服務帳號等)只寫 log,不回給使用者。
+					log.Printf("handleBlogPhotoOriginalUpload: 寫入原圖失敗 user=%s: %v", user.ID, err)
+					fail(http.StatusInternalServerError, "upload_failed", "上傳原圖失敗,請稍後再試")
+				}
+				return
+			}
+		default:
+			_, _ = io.Copy(io.Discard, part)
+		}
+		_ = part.Close()
+	}
+	if !gotFile {
+		fail(http.StatusBadRequest, "invalid_input", "缺少 file 欄位")
+		return
+	}
+
+	photo, err := s.store.CreateUploadedPhoto(user.ID, publicURL, note)
+	if err != nil {
+		log.Printf("handleBlogPhotoOriginalUpload: 建立圖片記錄失敗 user=%s: %v", user.ID, err)
+		fail(http.StatusInternalServerError, "create_failed", "建立圖片記錄失敗,請稍後再試")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"photoId":   photo.ID,
+		"publicUrl": publicURL,
+	})
+}
+
 // handleBlogPhotoComplete 處理 POST /v1/blog/photos/{photoId}/complete
 // ——使用者端確認原圖已經上傳完成,觸發處理(下載+resize+寫入
 // variants+更新 Status)。預設立即回應,不等處理完成(對齊
@@ -163,6 +317,30 @@ func (s *Server) handleBlogPhotoTriggerProcessing(w http.ResponseWriter, r *http
 	photoID := r.PathValue("photoId")
 	photo, ok := s.loadOwnedUploadedPhoto(w, r, photoID, user.ID)
 	if !ok {
+		return
+	}
+
+	// 後端縮圖關閉(預設,見 Server.blogPhotoServerResize):縮圖由前端產生並先上傳,
+	// 這裡只確認 thumbnail 與 large 都在了就標成 ready,不下載原圖、不 resize。
+	// llm 縮圖是選填(給 LLM 推論用,缺了不影響顯示)。
+	if !s.blogPhotoServerResize {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/retry") {
+			writeErr(w, http.StatusConflict, "server_resize_disabled", "後端縮圖目前關閉,請重新上傳圖片")
+			return
+		}
+		have := map[string]bool{}
+		for _, v := range photo.Variants {
+			have[v.Kind] = true
+		}
+		if !have[photoupload.VariantThumbnail] || !have[photoupload.VariantLarge] {
+			writeErr(w, http.StatusConflict, "variants_missing", "請先上傳 thumbnail 與 large 縮圖")
+			return
+		}
+		if err := s.store.SetUploadedPhotoStatus(photo.ID, "ready"); err != nil {
+			writeErr(w, http.StatusInternalServerError, "status_update_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 		return
 	}
 
@@ -306,6 +484,75 @@ func (s *Server) processUploadedPhoto(ctx context.Context, photo model.UploadedP
 		}
 	}
 	return nil
+}
+
+// clientVariantMaxBytes——前端衍生圖請求內容的大小上限。thumbnail 約數十 KB、llm 約
+// 100~300KB、large(最長邊 1600、品質 0.9)通常 300KB~1MB,4MB 留足餘裕又足以擋掉誤傳的原圖。
+const clientVariantMaxBytes = 4 << 20
+
+// handleBlogPhotoVariantUpload 處理 PUT /v1/blog/photos/{photoId}/variants/{kind}——
+// 接收前端用 canvas 縮好的 JPEG(請求內容就是圖片位元組,Content-Type: image/jpeg),
+// 存成這張圖的衍生版本。kind 只接受 thumbnail / large / llm(llm 是給 LLM 看圖推論用的
+// 尺寸,見 photoupload.VariantLLM)。2026-10 起縮圖統一由前端產生,見 Server.blogPhotoServerResize。
+//
+// 不走 pre-signed URL:縮圖只有數十 KB~1MB,直接經過 server 比多一輪簽發/確認簡單,
+// 也能在這裡解碼驗證它真的是 JPEG、寬高自己量(不信任前端回報的數字)。
+// 只收 JPEG(檢查檔頭,避免把任意內容以 image/jpeg 寫進公開 bucket)。
+// 同一張圖同一種 kind 已存在時回 200 status=exists,不覆寫資料庫記錄。
+func (s *Server) handleBlogPhotoVariantUpload(w http.ResponseWriter, r *http.Request) {
+	user := s.userFor(r)
+	if s.isGuestUser(user) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "請先登入")
+		return
+	}
+	kind := r.PathValue("kind")
+	maxEdge, ok := photoupload.ClientVariantMaxEdge(kind)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "kind 必須是 thumbnail、large 或 llm")
+		return
+	}
+	photo, ok := s.loadOwnedUploadedPhoto(w, r, r.PathValue("photoId"), user.ID)
+	if !ok {
+		return
+	}
+
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, clientVariantMaxBytes))
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "too_large", "縮圖過大")
+		return
+	}
+	if len(data) < 3 || data[0] != 0xFF || data[1] != 0xD8 || data[2] != 0xFF {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "縮圖必須是 JPEG")
+		return
+	}
+	decoded, err := photoupload.DecodeImage(data, "image/jpeg")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "縮圖無法解析")
+		return
+	}
+	if decoded.Width > maxEdge || decoded.Height > maxEdge {
+		writeErr(w, http.StatusBadRequest, "invalid_input", "縮圖尺寸過大")
+		return
+	}
+
+	url, err := s.blogPhotoUploader.UploadVariant(r.Context(), photo.OwnerID, photo.ID, kind, data)
+	if err != nil {
+		if errors.Is(err, photoupload.ErrNoBucket) {
+			writeErr(w, http.StatusServiceUnavailable, "upload_disabled", "圖片上傳功能目前未啟用")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "upload_failed", err.Error())
+		return
+	}
+	if _, err := s.store.CreatePhotoVariant(photo.ID, kind, url, decoded.Width, decoded.Height); err != nil {
+		if errors.Is(err, store.ErrAlreadyExists) {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "exists"})
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "create_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "created"})
 }
 
 // handleBlogPhotoList 處理 GET /v1/blog/photos——列出目前登入者自己

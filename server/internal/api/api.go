@@ -31,6 +31,11 @@ import (
 )
 
 type Server struct {
+	// oauthRegisterLimiter:POST /oauth/register 依來源 IP 限流(見 oauth.go)。
+	oauthRegisterLimiter *apigateway.RateLimiter
+	// mcpProxy:/mcp 轉接到 MCP 服務(MCP_UPSTREAM_URL);nil 代表沒啟用。
+	mcpProxy http.Handler
+
 	store  *store.Store
 	signer *auth.Signer
 	hub    *Hub
@@ -96,6 +101,13 @@ type Server struct {
 	// bucket 為空字串的 SignedUploader,各方法呼叫會直接回傳
 	// photoupload.ErrNoBucket,呼叫端(blog_photo.go)據此降級回應。
 	blogPhotoUploader *photoupload.SignedUploader
+	// blogPhotoServerResize——後端是否在 complete/retry 時自己下載原圖、產生
+	// thumbnail/large(photoupload.GenerateVariants)。預設關閉(環境變數
+	// BLOG_PHOTO_SERVER_RESIZE_ENABLED 明確設為 "true" 才開):2026-10 起縮圖統一由前端
+	// 產生並透過 PUT /v1/blog/photos/{photoId}/variants/{kind} 上傳(含給 LLM 用的 llm 尺寸),
+	// 後端處理先關閉但程式碼保留,日後要改回後端縮圖(例如 CLI 批次上傳)只需開旗標。
+	// 關閉時 complete 只檢查前端是否已上傳齊全,不處理影像。
+	blogPhotoServerResize bool
 
 	// newGeoGeocodeClient 建立 handleGeoGeocode 專用的 geo.Client——預設
 	// geo.New(真的打 Google Places API,見該函式)。只有這支 handler 透過
@@ -423,6 +435,7 @@ func New(st *store.Store, signer *auth.Signer, devMode bool, googleClientID stri
 		log.Printf("!!! 建立使用者上傳圖片用的 GCS uploader 失敗,部落格配圖上傳功能將不可用: %v", err)
 		blogPhotoUploader = &photoupload.SignedUploader{}
 	}
+	blogPhotoServerResize := os.Getenv("BLOG_PHOTO_SERVER_RESIZE_ENABLED") == "true"
 
 	// planAiRateLimiter:兩支 plan-ai 查詢端點各自的視窗長度/次數,見這個
 	// 欄位在 Server struct 上的完整說明(單一 RateLimiter 實例、各自
@@ -496,6 +509,8 @@ func New(st *store.Store, signer *auth.Signer, devMode bool, googleClientID stri
 	}
 
 	return &Server{
+		oauthRegisterLimiter:        apigateway.NewRateLimiter(),
+		mcpProxy:                    newMCPProxy(os.Getenv("MCP_UPSTREAM_URL")),
 		photoStorageBreaker:         photoStorageBreaker,
 		store:                       st,
 		signer:                      signer,
@@ -507,6 +522,7 @@ func New(st *store.Store, signer *auth.Signer, devMode bool, googleClientID stri
 		photoCache:                  storePhotoCache{store: st},
 		photoUploader:               uploader,
 		blogPhotoUploader:           blogPhotoUploader,
+		blogPhotoServerResize:       blogPhotoServerResize,
 		newGeoGeocodeClient:         geo.New,
 		newPlaceDetailsClient:       geo.New,
 		newMaintenancePhotoClient:   geo.New,
@@ -779,6 +795,18 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 
+	// 遠端 MCP 的 OAuth 與轉接(見 oauth.go)。cmd/server/main.go 要把這些路徑交給 Routes()。
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.withOAuth(s.handleOAuthProtectedResource))
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.withOAuth(s.handleOAuthProtectedResource))
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.withOAuth(s.handleOAuthServerMetadata))
+	mux.HandleFunc("POST /oauth/register", s.withOAuth(s.handleOAuthRegister))
+	mux.HandleFunc("GET /oauth/authorize", s.withOAuth(s.handleOAuthAuthorize))
+	mux.HandleFunc("POST /oauth/token", s.withOAuth(s.handleOAuthToken))
+	mux.HandleFunc("GET /v1/oauth/requests/{id}", s.withOAuth(s.handleOAuthRequestGet))
+	mux.HandleFunc("POST /v1/oauth/requests/{id}/approve", s.withOAuth(s.handleOAuthRequestApprove))
+	mux.HandleFunc("POST /v1/oauth/requests/{id}/deny", s.withOAuth(s.handleOAuthRequestDeny))
+	mux.HandleFunc("/mcp", s.withOAuth(s.handleMCP))
+
 	// onagent/* — onagent 平台 BackendDispatch 主動打過來的端點(server 端,
 	// 非前端 clienttools),見 onagent_dispatch.go 開頭的完整說明。刻意不掛在
 	// /internal/*(internalAuth 要求的 JWT 是 tripace 使用者登入憑證,onagent
@@ -823,6 +851,12 @@ func (s *Server) Routes() http.Handler {
 	// 需要先查 blog_profiles 把 handle 解析成 UserID,才能查到正確的
 	// 那一篇文章(見 handlePublicBlogArticle 的完整說明)。
 	mux.HandleFunc("GET /v1/blog/{handle}/{slug}", s.handlePublicBlogArticle)
+	// 作者頁與部落格首頁(blog_public.go)——同樣免登入、只回已發布文章。
+	// /v1/blog/{handle} 與下方 /v1/blog/profile、/v1/blog/articles、
+	// /v1/blog/photos 字面路由並存(字面較具體者優先),所以這三個字
+	// 被列為 handle 保留字(validateBlogProfileHandle)。
+	mux.HandleFunc("GET /v1/blog/{handle}", s.handlePublicBlogAuthor)
+	mux.HandleFunc("GET /v1/blog-index", s.handlePublicBlogIndex)
 
 	// 範例行程(itinerary_page.go)公開讀取——「AI 排過的主題行程展示」
 	// /itineraries 清單頁跟詳細頁會打這兩支,無需登入,只回傳
@@ -847,10 +881,12 @@ func (s *Server) Routes() http.Handler {
 	// 操作的是「目前登入者自己的圖片」,身分完全來自 JWT(s.userFor),
 	// 不需要也不該讓呼叫端在網址上指定 handle(那是給公開讀取端點用的
 	// 人類可讀識別字,操作自己的資源不需要繞這一層)。
+	mux.HandleFunc("POST /v1/blog/photos", s.handleBlogPhotoOriginalUpload)
 	mux.HandleFunc("POST /v1/blog/photos/upload-url", s.handleBlogPhotoUploadURL)
 	mux.HandleFunc("GET /v1/blog/photos", s.handleBlogPhotoList)
 	mux.HandleFunc("POST /v1/blog/photos/{photoId}/complete", s.handleBlogPhotoComplete)
 	mux.HandleFunc("POST /v1/blog/photos/{photoId}/retry", s.handleBlogPhotoRetry)
+	mux.HandleFunc("PUT /v1/blog/photos/{photoId}/variants/{kind}", s.handleBlogPhotoVariantUpload)
 	mux.HandleFunc("PATCH /v1/blog/photos/{photoId}/focal", s.handleBlogPhotoFocal)
 	mux.HandleFunc("PATCH /v1/blog/photos/{photoId}/note", s.handleBlogPhotoNote)
 	mux.HandleFunc("PATCH /v1/blog/photos/{photoId}/rating", s.handleBlogPhotoRating)
@@ -861,6 +897,28 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/blog/profile", s.handleBlogProfileGet)
 	mux.HandleFunc("POST /v1/blog/profile", s.handleBlogProfileSet)
 
+	// 「我的文章列表」(content_page.go handleMyContentPageList 的完整
+	// 說明)——列出目前登入者自己發表過的 content_pages(不分
+	// draft/published),供左側功能列「部落格」面板的文章列表 UI 使用。
+	// 身分完全來自 JWT(s.requireRealUser),路徑同上面 photos/profile
+	// 系列不帶 handle——操作自己的資源不需要繞公開讀取那層人類可讀
+	// 識別字。
+	mux.HandleFunc("GET /v1/blog/articles", s.handleMyContentPageList)
+	// 使用者自助式文章 create/get/update/publish(2026-10 新增,見
+	// handleMyContentPageCreate 開頭的完整說明)——跟上面唯讀的 list
+	// 不同,這四支是編輯器(blog/ArticleEditor.tsx)實際存檔時會打的
+	// 寫入端點,ownerID 固定是登入者自己,不支援 CLI 管理端點才有的
+	// official 切換。
+	mux.HandleFunc("POST /v1/blog/articles", s.handleMyContentPageCreate)
+	mux.HandleFunc("GET /v1/blog/articles/{slug}", s.handleMyContentPageGet)
+	mux.HandleFunc("PUT /v1/blog/articles/{slug}", s.handleMyContentPageUpdate)
+	mux.HandleFunc("PATCH /v1/blog/articles/{slug}/publish", s.handleMyContentPagePublish)
+	mux.HandleFunc("DELETE /v1/blog/articles/{slug}", s.handleMyContentPageDelete)
+
+	// 文章即時草稿(blog_live_draft.go 的完整說明)——網頁編輯器與 MCP 共用的未存檔文章狀態。
+	mux.HandleFunc("GET /v1/blog/live-drafts/{key}", s.handleBlogLiveDraftGet)
+	mux.HandleFunc("PUT /v1/blog/live-drafts/{key}", s.handleBlogLiveDraftPut)
+	mux.HandleFunc("DELETE /v1/blog/live-drafts/{key}", s.handleBlogLiveDraftDelete)
 
 	// cli-auth — CLI(cmd/cli)瀏覽器登入流程(`tripace-cli login --web`),
 	// 換回一個能通過下面 internalAuth 的 JWT。start/exchange 不需登入:
@@ -1145,7 +1203,7 @@ func (s *Server) Routes() http.Handler {
 
 	mux.Handle("/internal/", internalAuth(s.signer, internalMux))
 
-	return s.requestLogging(cors(mux))
+	return s.requestLogging(cors(s.mcpTokenGate(mux)))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

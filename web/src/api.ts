@@ -300,6 +300,27 @@ export function approveCliAuth(cfg: ClientConfig, id: string) {
   )
 }
 
+// ---- 遠端 MCP 的 OAuth 核准(見後端 internal/api/oauth.go 與 home/OAuthConsentPage.tsx)----
+// 核准頁網址 /oauth/consent?request=<id>。getOAuthRequest 不需登入;approve 必須已登入。
+// approve/deny 回傳要導向的回呼網址(已帶好授權碼或 access_denied 與 state)。
+export interface OAuthRequestInfo {
+  clientName: string
+  redirectHost: string
+  scopes: string[]
+}
+
+export function getOAuthRequest(cfg: ClientConfig, id: string) {
+  return request<OAuthRequestInfo>(cfg, 'GET', `/v1/oauth/requests/${encodeURIComponent(id)}`)
+}
+
+export function approveOAuthRequest(cfg: ClientConfig, id: string) {
+  return request<{ redirectUrl: string }>(cfg, 'POST', `/v1/oauth/requests/${encodeURIComponent(id)}/approve`)
+}
+
+export function denyOAuthRequest(cfg: ClientConfig, id: string) {
+  return request<{ redirectUrl: string }>(cfg, 'POST', `/v1/oauth/requests/${encodeURIComponent(id)}/deny`)
+}
+
 // ---- CLI device code 登入(`tripace-cli login --device`,OAuth 2.0 Device
 // Authorization Grant / RFC 8628)。跟上面 loopback 回呼流程的差異見
 // server/internal/store/cliauth.go 開頭的說明——這裡對應的是 /device
@@ -1296,12 +1317,57 @@ export function fetchPublicThemePage(cfg: ClientConfig, slug: string) {
 // 選填是因為舊資料/尚未指定作者的頁面不會有這個欄位。content 同樣用
 // unknown,形狀由呼叫端依 web/src/blog/types.ts 的 ThemePageContent 自行
 // 斷言。
+export interface BlogAuthor {
+  handle: string
+  avatarUrl?: string
+}
+
+// BlogArticleSummary:作者頁 / 部落格首頁的文章卡摘要(後端 GET /v1/blog/{handle}、GET /v1/blog-index)。
+export interface BlogArticleSummary {
+  slug: string
+  title: string
+  lede?: string
+  heroPhotoId?: string
+  publishedAt: string
+  // 只有部落格首頁(跨作者)會帶 handle / avatarUrl;作者頁在回應最外層有 author。
+  handle?: string
+  avatarUrl?: string
+}
+
 export function fetchPublicBlogArticle(cfg: ClientConfig, handle: string, slug: string) {
-  return request<{ id: string; slug: string; content: unknown; status: string; updatedAt: string; ownerId?: string }>(
+  return request<{
+    id: string
+    slug: string
+    content: unknown
+    status: string
+    updatedAt: string
+    ownerId?: string
+    author?: BlogAuthor
+    publishedAt?: string
+  }>(
     cfg,
     'GET',
     `/v1/blog/${encodeURIComponent(handle)}/${encodeURIComponent(slug)}`,
   )
+}
+
+// fetchPublicBlogAuthor:GET /v1/blog/{handle}(免登入)——作者頁:作者資料與已發布文章(新→舊)。handle 不存在為 404。
+export function fetchPublicBlogAuthor(cfg: ClientConfig, handle: string) {
+  return request<{ author: BlogAuthor; articles: BlogArticleSummary[] }>(
+    cfg,
+    'GET',
+    `/v1/blog/${encodeURIComponent(handle)}`,
+  )
+}
+
+// fetchBlogIndex:GET /v1/blog-index(免登入)——部落格首頁:跨作者最新已發布文章。
+export function fetchBlogIndex(cfg: ClientConfig, limit = 30) {
+  return request<{ articles: BlogArticleSummary[] }>(cfg, 'GET', `/v1/blog-index?limit=${limit}`)
+}
+
+// deleteMyContentPage:DELETE /v1/blog/articles/{slug}——刪除登入者自己名下的文章(不可復原)。
+export function deleteMyContentPage(cfg: ClientConfig, slug: string) {
+  return request<{ status: string }>(cfg, 'DELETE', `/v1/blog/articles/${encodeURIComponent(slug)}`)
 }
 
 // fetchPublicItineraryPage:GET /v1/itinerary-pages/{slug}(免登入,見
@@ -1342,7 +1408,7 @@ export function fetchPublicItineraryPageList(cfg: ClientConfig) {
 // 就只回傳「展開 photoId 成可顯示圖片」所需的最小欄位,不是省略前端
 // 自己挑欄位,兩邊型別定義要對應一致。
 export interface PublicPhotoVariant {
-  kind: string // "thumbnail" | "large"
+  kind: string // "thumbnail" | "large" | "llm"
   url: string
   width: number
   height: number
@@ -1375,11 +1441,11 @@ export function fetchPublicBlogPhotosByIDs(cfg: ClientConfig, ids: string[]) {
 // GUEST_CFG,否則一律收到 401。 ----
 
 // PhotoVariant:對齊後端 model.PhotoVariant 的 JSON 形狀——原圖的其中一種
-// 尺寸衍生版本("thumbnail"/"large")。
+// 尺寸衍生版本("thumbnail"/"large"/"llm",llm 是給 LLM 看圖推論用)。
 export interface PhotoVariant {
   id: string
   photoId: string
-  kind: string // "thumbnail" | "large"
+  kind: string // "thumbnail" | "large" | "llm"
   url: string
   width: number
   height: number
@@ -1423,30 +1489,64 @@ export function fetchMyUploadedPhotos(cfg: ClientConfig) {
   )
 }
 
-// createPhotoUploadURL:POST /v1/blog/photos/upload-url——建立一筆 pending
-// 狀態的原圖記錄,同時簽出讓瀏覽器端可以直接 PUT 上傳原圖的 pre-signed
-// URL(見後端 handleBlogPhotoUploadURL 的完整說明)。呼叫端拿到 uploadUrl
-// 後,直接用瀏覽器原生 fetch PUT 給 GCS,不經過我方 server 轉傳一次完整
-// 的圖片位元組;拿到 publicUrl 則是這張原圖之後的公開存取網址。
-export function createPhotoUploadURL(cfg: ClientConfig, contentType: string) {
-  return request<{ photoId: string; uploadUrl: string; publicUrl: string }>(
-    cfg,
-    'POST',
-    '/v1/blog/photos/upload-url',
-    { contentType },
-  )
+// uploadPhotoOriginal:POST /v1/blog/photos——經後端上傳原圖(multipart:note 在前、file 在後),
+// 後端寫進 GCS 並建立一筆 pending 記錄,回傳 photoId 與原圖公開網址(見後端
+// handleBlogPhotoOriginalUpload)。之後照常用 uploadPhotoVariant 上傳縮圖、completePhotoUpload 收尾。
+// 不走 request():請求內容是 FormData,Content-Type(含 boundary)交給瀏覽器自己帶。
+// note(選填):建立記錄時一併寫入的備註。
+export async function uploadPhotoOriginal(cfg: ClientConfig, file: Blob, note?: string) {
+  const form = new FormData()
+  if (note) form.append('note', note)
+  form.append('file', file)
+  const url = cfg.baseURL.replace(/\/+$/, '') + '/v1/blog/photos'
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: cfg.token ? { Authorization: `Bearer ${cfg.token}` } : {},
+    body: form,
+  })
+  if (!res.ok) {
+    let detail = ''
+    try {
+      detail = ((await res.json()) as { error?: { message?: string } }).error?.message ?? ''
+    } catch {
+      /* 非 JSON 回應就只報狀態碼 */
+    }
+    throw new Error(`上傳原圖失敗(HTTP ${res.status}${detail ? `:${detail}` : ''})`)
+  }
+  return (await res.json()) as { photoId: string; publicUrl: string }
 }
 
 // completePhotoUpload:POST /v1/blog/photos/{photoId}/complete——通知後端
-// 原圖已經上傳完成,觸發背景處理(下載原圖、產生 thumbnail/large 兩種
-// 衍生版本)。立即回應 "processing",不等背景處理完成(見後端
-// handleBlogPhotoComplete 的完整說明)。
+// 原圖已經上傳完成。縮圖統一由前端產生並先用 uploadPhotoVariant 上傳(後端縮圖預設關閉)
+// 時,後端只檢查 thumbnail/large 是否齊全並回 "ready";後端縮圖開啟時才會觸發背景處理並
+// 回 "processing"(見後端 handleBlogPhotoComplete 的完整說明)。
 export function completePhotoUpload(cfg: ClientConfig, photoId: string) {
   return request<{ status: string }>(
     cfg,
     'POST',
     `/v1/blog/photos/${encodeURIComponent(photoId)}/complete`,
   )
+}
+
+// uploadPhotoVariant:PUT /v1/blog/photos/{photoId}/variants/{kind}——上傳前端用 canvas 縮好的
+// JPEG 衍生圖(kind 為 thumbnail / large / llm,見 blog/photoVariants.ts)。請求內容是圖片位元組
+// 本身(不是 JSON),所以不走 request();同一張圖同一種 kind 重複上傳回 exists,視為成功。
+export async function uploadPhotoVariant(cfg: ClientConfig, photoId: string, kind: string, blob: Blob) {
+  const url = cfg.baseURL.replace(/\/+$/, '') + `/v1/blog/photos/${encodeURIComponent(photoId)}/variants/${encodeURIComponent(kind)}`
+  const res = await fetch(url, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'image/jpeg', ...(cfg.token ? { Authorization: `Bearer ${cfg.token}` } : {}) },
+    body: blob,
+  })
+  if (!res.ok) {
+    let detail = ''
+    try {
+      detail = ((await res.json()) as { error?: { message?: string } }).error?.message ?? ''
+    } catch {
+      /* 非 JSON 回應就只報狀態碼 */
+    }
+    throw new Error(`上傳${kind}縮圖失敗(HTTP ${res.status}${detail ? `:${detail}` : ''})`)
+  }
 }
 
 // retryPhotoProcessing:POST /v1/blog/photos/{photoId}/retry——針對處理
@@ -1485,6 +1585,16 @@ export function setPhotoRating(cfg: ClientConfig, photoId: string, rating: numbe
     'PATCH',
     `/v1/blog/photos/${encodeURIComponent(photoId)}/rating`,
     { rating },
+  )
+}
+
+// setPhotoNote:PATCH /v1/blog/photos/{photoId}/note——設定這張圖的備註(整段取代,傳空字串清空)。
+export function setPhotoNote(cfg: ClientConfig, photoId: string, note: string) {
+  return request<{ status: string }>(
+    cfg,
+    'PATCH',
+    `/v1/blog/photos/${encodeURIComponent(photoId)}/note`,
+    { note },
   )
 }
 
@@ -1528,5 +1638,134 @@ export function setMyBlogProfile(cfg: ClientConfig, handle: string, avatarUrl?: 
     handle,
     avatarUrl: avatarUrl ?? '',
   })
+}
+
+// MyContentPage:對齊後端 model.ContentPage 的 JSON 形狀(GET
+// /v1/blog/articles 回應裡的每一筆)——「我的文章列表」用的摘要資料,
+// 不含完整 content(後端這支端點刻意不展開 content,title 是後端寫入
+// 時另外解析存好的反正規化快取欄位,見 server 端
+// store.contentPageRow.Title 的完整說明,不是前端自己去解析)。
+export interface MyContentPage {
+  id: string
+  ownerId?: string
+  slug: string
+  title?: string
+  status: 'draft' | 'published'
+  updatedBy?: string
+  createdAt: string
+  updatedAt: string
+}
+
+// fetchMyContentPages:GET /v1/blog/articles——列出目前登入者自己發表過
+// 的所有文章(不分 draft/published,見後端 handleMyContentPageList 的
+// 完整說明)。供「我的文章列表」面板使用,呼叫端通常還需要搭配
+// fetchMyBlogProfile 取得 handle,才能組出 /u/{handle}/{slug} 這種
+// 「點進去看文章」的連結(見 BlogArticlePage.tsx 的路由格式)。
+export function fetchMyContentPages(cfg: ClientConfig) {
+  return request<{ contentPages: MyContentPage[] }>(cfg, 'GET', '/v1/blog/articles').then(
+    (r) => r.contentPages,
+  )
+}
+
+// MyContentPageDetail:對齊後端 model.ContentPage 的完整 JSON 形狀
+// (model_content_page.go MarshalJSON)——跟上面的 MyContentPage(列表用
+// 摘要,不含 content)不同,這是編輯器打開單篇文章時需要的完整形狀,
+// content 用 unknown(而非 blog/types.ts 的 ThemePageContent)是因為
+// 後端完全不驗證 content 內部結構(見 content_page.go isJSONObject 的
+// 完整說明),呼叫端自己決定要不要、怎麼把 unknown 收斂成 ThemePageContent
+// ——對齊 fetchPublicThemePage 回應型別用 unknown 的既有慣例。
+export interface MyContentPageDetail {
+  id: string
+  ownerId?: string
+  slug: string
+  title?: string
+  content: unknown
+  status: 'draft' | 'published'
+  updatedBy?: string
+  createdAt: string
+  updatedAt: string
+}
+
+// fetchMyContentPage:GET /v1/blog/articles/{slug}——讀取登入者自己名下
+// 單篇文章的完整內容(不分 draft/published,見後端
+// handleMyContentPageGet 的完整說明),供編輯器開啟既有文章時使用。
+export function fetchMyContentPage(cfg: ClientConfig, slug: string) {
+  return request<MyContentPageDetail>(cfg, 'GET', `/v1/blog/articles/${encodeURIComponent(slug)}`)
+}
+
+// createMyContentPage:POST /v1/blog/articles——以登入者身份建立一篇新
+// 文章(見後端 handleMyContentPageCreate 的完整說明)。content 收任意
+// 物件(呼叫端傳 ThemePageContent),這裡直接轉發,不在前端這層做額外
+// 的字串化——後端期待 content 是巢狀 JSON 物件而非字串(對齊 GET 回應
+// 形狀對稱的既有慣例)。
+export function createMyContentPage(cfg: ClientConfig, slug: string, content: unknown) {
+  return request<MyContentPageDetail>(cfg, 'POST', '/v1/blog/articles', { slug, content })
+}
+
+// updateMyContentPage:PUT /v1/blog/articles/{slug}——整份覆寫登入者自己
+// 名下單篇文章的 content(見後端 handleMyContentPageUpdate 的完整
+// 說明),不動 status。
+export function updateMyContentPage(cfg: ClientConfig, slug: string, content: unknown) {
+  return request<{ status: string }>(cfg, 'PUT', `/v1/blog/articles/${encodeURIComponent(slug)}`, { content })
+}
+
+// BlogLiveDraft:文章即時草稿——網頁編輯器與 MCP(web/mcp/blog-article)共用的未存檔狀態(見後端 model.BlogLiveDraft)。
+// content 只有 {title, lede, blocks};version 每次寫入加 1,寫入要帶 baseVersion。
+export interface BlogLiveDraft {
+  articleKey: string
+  content: { title: string; lede: string; blocks: unknown[] }
+  version: number
+  updatedBy: 'editor' | 'mcp'
+  updatedAt: string
+}
+
+// fetchBlogLiveDraft:GET /v1/blog/live-drafts/{key};沒有草稿回 null。
+export async function fetchBlogLiveDraft(cfg: ClientConfig, key: string): Promise<BlogLiveDraft | null> {
+  try {
+    return await request<BlogLiveDraft>(cfg, 'GET', `/v1/blog/live-drafts/${encodeURIComponent(key)}`)
+  } catch (e) {
+    if (e instanceof ApiError && e.call.status === 404) return null
+    throw e
+  }
+}
+
+// putBlogLiveDraft:PUT /v1/blog/live-drafts/{key}。版本不符(另一邊剛改過)回 {ok:false, current}。
+export async function putBlogLiveDraft(
+  cfg: ClientConfig,
+  key: string,
+  content: BlogLiveDraft['content'],
+  baseVersion: number,
+): Promise<{ ok: true; draft: BlogLiveDraft } | { ok: false; current: BlogLiveDraft | null }> {
+  try {
+    const draft = await request<BlogLiveDraft>(cfg, 'PUT', `/v1/blog/live-drafts/${encodeURIComponent(key)}`, {
+      content,
+      baseVersion,
+      source: 'editor',
+    })
+    return { ok: true, draft }
+  } catch (e) {
+    if (e instanceof ApiError && e.call.status === 409) {
+      return { ok: false, current: (e.call.responseBody as { current?: BlogLiveDraft } | null)?.current ?? null }
+    }
+    throw e
+  }
+}
+
+// deleteBlogLiveDraft:DELETE /v1/blog/live-drafts/{key};帶 version 時只在仍是那個版本才刪。
+export function deleteBlogLiveDraft(cfg: ClientConfig, key: string, version?: number) {
+  const q = version ? `?version=${version}` : ''
+  return request<null>(cfg, 'DELETE', `/v1/blog/live-drafts/${encodeURIComponent(key)}${q}`)
+}
+
+// setMyContentPagePublished:PATCH /v1/blog/articles/{slug}/publish——
+// 切換登入者自己名下單篇文章的發布狀態(見後端
+// handleMyContentPagePublish 的完整說明)。
+export function setMyContentPagePublished(cfg: ClientConfig, slug: string, published: boolean) {
+  return request<{ status: string }>(
+    cfg,
+    'PATCH',
+    `/v1/blog/articles/${encodeURIComponent(slug)}/publish`,
+    { published },
+  )
 }
 

@@ -2,7 +2,7 @@
 // 端點函式(health/fetchTrips 等)間接測試它的行為——這樣測到的也正是
 // 實際呼叫端會經歷的路徑,而非繞過 request() 直接測一個內部實作細節。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { health, fetchTrips, createTrip, onApiCall, ApiError, type ApiCall, type ClientConfig } from './api'
+import { health, fetchTrips, createTrip, onApiCall, ApiError, uploadPhotoOriginal, type ApiCall, type ClientConfig } from './api'
 
 const cfg: ClientConfig = { baseURL: 'http://localhost:8080', token: null }
 
@@ -145,5 +145,45 @@ describe('request (透過 health/fetchTrips 等公開端點間接測試)', () =>
     unsubscribe()
     expect(received[0].responseBody).toBeNull()
     expect(received[0].responseText).toBe('not json at all')
+  })
+})
+
+describe('uploadPhotoOriginal(經後端上傳原圖)', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('以 multipart POST /v1/blog/photos,note 在 file 前,帶 token、不自訂 Content-Type', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ photoId: 'upf_1', publicUrl: 'https://storage.googleapis.com/b/x.jpg' }))
+    const file = new File([new Uint8Array([0xff, 0xd8, 0xff])], 'a.jpg', { type: 'image/jpeg' })
+    const got = await uploadPhotoOriginal({ baseURL: 'http://localhost:8080/', token: 'tok' }, file, '清水寺')
+
+    expect(got).toEqual({ photoId: 'upf_1', publicUrl: 'https://storage.googleapis.com/b/x.jpg' })
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('http://localhost:8080/v1/blog/photos')
+    expect(init.method).toBe('POST')
+    expect(init.headers).toEqual({ Authorization: 'Bearer tok' })
+    const form = init.body as FormData
+    expect([...form.keys()]).toEqual(['note', 'file'])
+    expect(form.get('note')).toBe('清水寺')
+    expect((form.get('file') as File).size).toBe(3)
+  })
+
+  it('沒有 note 時只送 file', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ photoId: 'upf_2', publicUrl: 'u' }))
+    await uploadPhotoOriginal(cfg, new Blob([new Uint8Array([1])]))
+    const form = fetchMock.mock.calls[0][1].body as FormData
+    expect([...form.keys()]).toEqual(['file'])
+    expect(fetchMock.mock.calls[0][1].headers).toEqual({})
+  })
+
+  it('失敗時錯誤訊息帶狀態碼與後端訊息', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error: { code: 'too_large', message: '原圖超過 25MB 上限' } }, 413))
+    await expect(uploadPhotoOriginal(cfg, new Blob([new Uint8Array([1])]))).rejects.toThrow('上傳原圖失敗(HTTP 413:原圖超過 25MB 上限)')
   })
 })

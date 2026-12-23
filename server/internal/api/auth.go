@@ -13,6 +13,10 @@ import (
 // userFor 從請求的 Authorization header 解析目前使用者。
 // 無 token 或 token 無效時,回退為訪客(維持可跳過登入的體驗)。
 func (s *Server) userFor(r *http.Request) model.User {
+	// 遠端 MCP 的 access token 已由 mcpTokenGate 驗證並限定可用的路徑。
+	if u, ok := mcpUserFromContext(r); ok {
+		return u
+	}
 	token, err := auth.ParseBearer(r.Header.Get("Authorization"))
 	if err != nil {
 		return s.guestUser

@@ -173,6 +173,12 @@ jobs:
           # 影響,能被正確讀到——2026-10 使用者明確決定這個變數只透過這裡
           # (CD 部署流程)設定,不支援/不需要考慮本機 .env 檔案這條路徑。
           ENV_VARS="${ENV_VARS},SITE_BASE_URL=https://tripace.io"
+          # 遠端 MCP(internal/api/oauth.go):OAUTH_ISSUER 固定 OAuth issuer 與 token audience
+          # (<issuer>/mcp),不能依請求的 Host 推,否則經 *.run.app 進來會拿到不同 audience 的 token。
+          # MCP_UPSTREAM_URL 是 tripace-mcp 服務的網址(deploy-mcp.yml 部署後設成 repository
+          # variable);沒設時 /mcp 回 503,其餘功能不受影響。
+          ENV_VARS="${ENV_VARS},OAUTH_ISSUER=https://tripace.io"
+          ENV_VARS="${ENV_VARS},MCP_UPSTREAM_URL=${{ vars.MCP_UPSTREAM_URL }}"
 
           SECRETS="DATABASE_URL=DATABASE_URL:latest"
           SECRETS="${SECRETS},JWT_SECRET=JWT_SECRET:latest"
@@ -203,6 +209,8 @@ jobs:
           # SignBlob 簽發 pre-signed URL,該 SA 需要對自己有
           # roles/iam.serviceAccountTokenCreator(已手動設定)才能
           # 成功自簽。
+          # 2026-12:網頁與 CLI 改成經後端上傳原圖(POST /v1/blog/photos,後端用 ADC 直接寫 GCS),
+          # 不再需要 pre-signed URL;GCS_SERVICE_ACCOUNT_EMAIL 只剩舊的 upload-url 端點在用。
           SECRETS="${SECRETS},BLOG_PHOTO_UPLOAD_BUCKET=BLOG_PHOTO_UPLOAD_BUCKET:latest"
           SECRETS="${SECRETS},GCS_SERVICE_ACCOUNT_EMAIL=GCS_SERVICE_ACCOUNT_EMAIL:latest"
 

@@ -55,6 +55,10 @@ type Claims struct {
 	Name string `json:"name"` // 顯示名稱
 	Exp  int64  `json:"exp"`  // 到期(Unix 秒)
 	Iat  int64  `json:"iat"`  // 簽發(Unix 秒)
+	// Aud/Scope 只出現在限定用途的 token(例如遠端 MCP 的 OAuth access token,見
+	// SignAudience)。一般登入 token 沒有這兩個欄位。
+	Aud   string `json:"aud,omitempty"`
+	Scope string `json:"scope,omitempty"`
 }
 
 // Signer 用一把對稱金鑰簽發/驗證 JWT。
@@ -70,12 +74,30 @@ func NewSigner(secret string, ttl time.Duration) *Signer {
 // Sign 為使用者簽一個 JWT。
 func (s *Signer) Sign(userID, name string) (string, error) {
 	now := time.Now()
-	claims := Claims{
+	return s.signClaims(Claims{
 		Sub:  userID,
 		Name: name,
 		Iat:  now.Unix(),
 		Exp:  now.Add(s.ttl).Unix(),
-	}
+	})
+}
+
+// SignAudience 簽一個限定 audience 與 scope 的 JWT(遠端 MCP 的 OAuth access token)。
+// 這種 token 不會被 Verify 接受,只能用 VerifyAudience 對同一個 audience 驗證,
+// 所以拿到它的一方無法把它當一般登入 token 存取帳號的其他功能。
+func (s *Signer) SignAudience(userID, name, aud, scope string, ttl time.Duration) (string, error) {
+	now := time.Now()
+	return s.signClaims(Claims{
+		Sub:   userID,
+		Name:  name,
+		Iat:   now.Unix(),
+		Exp:   now.Add(ttl).Unix(),
+		Aud:   aud,
+		Scope: scope,
+	})
+}
+
+func (s *Signer) signClaims(claims Claims) (string, error) {
 	header := map[string]string{"alg": "HS256", "typ": "JWT"}
 
 	hb, _ := json.Marshal(header)
@@ -87,8 +109,35 @@ func (s *Signer) Sign(userID, name string) (string, error) {
 	return signingInput + "." + sig, nil
 }
 
-// Verify 驗證 JWT 並回傳 claims。
+// ErrWrongAudience:token 合法,但是限定給別的用途(audience)使用。
+var ErrWrongAudience = errors.New("token audience mismatch")
+
+// Verify 驗證一般登入 JWT 並回傳 claims。限定 audience 的 token(SignAudience)一律拒絕,
+// 讓它們不能被當成一般登入 token 使用。
 func (s *Signer) Verify(token string) (*Claims, error) {
+	c, err := s.verifyAny(token)
+	if err != nil {
+		return nil, err
+	}
+	if c.Aud != "" {
+		return nil, ErrWrongAudience
+	}
+	return c, nil
+}
+
+// VerifyAudience 驗證限定 audience 的 JWT:aud 必須完全等於 aud。
+func (s *Signer) VerifyAudience(token, aud string) (*Claims, error) {
+	c, err := s.verifyAny(token)
+	if err != nil {
+		return nil, err
+	}
+	if aud == "" || c.Aud != aud {
+		return nil, ErrWrongAudience
+	}
+	return c, nil
+}
+
+func (s *Signer) verifyAny(token string) (*Claims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, ErrInvalidToken

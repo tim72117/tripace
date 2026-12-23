@@ -80,6 +80,8 @@ const TainanChikanPage = lazy(() => import('./home/TainanChikanPage').then((m) =
 const PrivacyPage = lazy(() => import('./home/PrivacyPage').then((m) => ({ default: m.PrivacyPage })))
 const TermsPage = lazy(() => import('./home/TermsPage').then((m) => ({ default: m.TermsPage })))
 const CliAuthPage = lazy(() => import('./home/CliAuthPage').then((m) => ({ default: m.CliAuthPage })))
+const OAuthConsentPage = lazy(() => import('./home/OAuthConsentPage').then((m) => ({ default: m.OAuthConsentPage })))
+const ServerRouteReload = lazy(() => import('./home/ServerRouteReload').then((m) => ({ default: m.ServerRouteReload })))
 const DeviceAuthPage = lazy(() => import('./home/DeviceAuthPage').then((m) => ({ default: m.DeviceAuthPage })))
 const PublicViewScreen = lazy(() => import('./trip/PublicViewScreen').then((m) => ({ default: m.PublicViewScreen })))
 const PhoneContent = lazy(() => import('./planning/member/phone/Content').then((m) => ({ default: m.Content })))
@@ -124,6 +126,10 @@ const BlogArticlePage = lazy(() => import('./blog/BlogArticlePage').then((m) => 
 // 裁切焦點(見該檔案開頭的完整說明)——後端上傳/焦點 API 見
 // server/internal/api/blog_photo.go,與 BlogArticlePage 同屬「部落格
 // 發文」功能,但這是獨立的圖片管理頁,不涉及文章內容渲染。
+// BlogAuthorPage(/u/:handle 作者頁)與 BlogIndexPage(/blog 部落格首頁):免登入的已發布文章列表,見 blog/BlogPublicPages.tsx。
+// 務必同步 server/cmd/server/static.go 的 knownRoutePatterns(`^/u/[^/]+$`、`^/blog$`)。
+const BlogAuthorPage = lazy(() => import('./blog/BlogPublicPages').then((m) => ({ default: m.BlogAuthorPage })))
+const BlogIndexPage = lazy(() => import('./blog/BlogPublicPages').then((m) => ({ default: m.BlogIndexPage })))
 const PhotoManagerPage = lazy(() => import('./blog/PhotoManagerPage').then((m) => ({ default: m.PhotoManagerPage })))
 // LayoutGalleryPage:/dev/layouts 路由,開發用的版型目錄頁(2026-10 新增,
 // 見該檔案開頭的完整說明)——陳列 BlogArticle.css 目前支援的所有版型,
@@ -288,6 +294,8 @@ export function App() {
               的既有模式)取出 :handle/:slug 兩個路徑參數,轉交給
               BlogArticlePage。 */}
           <Route path="/u/:handle/:slug" element={<BlogArticleRoute />} />
+          <Route path="/u/:handle" element={<BlogAuthorRoute />} />
+          <Route path="/blog" element={<BlogIndexPage />} />
           {/* /blog/photos:部落客上傳圖片管理頁(見 blog/PhotoManagerPage.tsx
               開頭的完整說明)——需登入:訪客可到達這個網址,頁面內自己用
               useAppState() 判斷 isGuest 並內嵌登入表單,不是擋下或導轉。這個專案沒有
@@ -320,6 +328,26 @@ export function App() {
               (見 CliAuthPage.tsx)。與 /public/{token} 一樣是獨立於主要 App
               狀態機之外的頁面,不套用 planning/member/phone/Content 那套登入/旅程/聊天畫面
               切換邏輯。 */}
+          {/* /oauth/consent:遠端 MCP(例如 Claude 自訂連接器)OAuth 授權的核准頁,
+              後端 /oauth/authorize 驗證完請求後導過來(見 OAuthConsentPage.tsx)。 */}
+          {/* /oauth/authorize:正常由後端處理,只有殘留的舊版 service worker 攔截時才會落到這裡,
+              卸載後重新載入一次(見 ServerRouteReload.tsx)。 */}
+          <Route
+            path="/oauth/authorize"
+            element={
+              <div className={styles.webApp}>
+                <ServerRouteReload />
+              </div>
+            }
+          />
+          <Route
+            path="/oauth/consent"
+            element={
+              <div className={styles.webApp}>
+                <OAuthConsentPage />
+              </div>
+            }
+          />
           <Route
             path="/cli-auth"
             element={
@@ -340,6 +368,41 @@ export function App() {
               <div className={styles.webApp}>
                 <DeviceAuthPage />
               </div>
+            }
+          />
+          {/* /app/blog、/app/blog/:slug:2026-10 新增,使用者明確要求「部落格
+              頁面給獨立路由」——跟下方 /app 路由註解提到的「/app/:panelMode?
+              已整段移除,side panel 展開狀態不反映在網址上」這個刻意決定
+              有意的例外:只對 blog/blog-editor 這兩個 panelMode 重新引入
+              網址驅動,其餘 panelMode(trips/timeline/geo-outline 等)
+              維持純 useState、不綁路由。
+              元素內容跟下面 /app 完全相同(同樣渲染 PhoneContent,寬螢幕
+              會切到桌面版 planning/member/desktop/Content)——實際的「網址 ↔
+              panelMode」同步邏輯在 planning/member/desktop/Content.tsx 內部用
+              useLocation()/useNavigate() 處理,不是在這裡用路徑參數
+              改變渲染內容,理由是 ContentProps 介面被 PhoneContent 的
+              每個呼叫端共用,不想為了這兩個 panelMode 額外擴充整條 props
+              傳遞鏈——桌面版 Content 本身已經在 BrowserRouter context 內,
+              可以直接呼叫 router hook,不需要外部傳參數。手機版沒有 blog
+              面板,打開這兩個網址時等同 /app。
+              server/cmd/server/static.go 的 knownRoutePatterns 已同步新增。
+              放在 /app 本身前面,是因為 React Router 比對靜態片段優先於
+              下方 /app/:legacyPanelMode 這個單層相容萬用路由,但明確放在
+              前面表達意圖,不依賴排序規則本身。 */}
+          <Route
+            path="/app/blog"
+            element={
+              <KeyboardShrinkGuard className={`${styles.webApp} app-theme-root`} dataTheme={props.theme ?? undefined}>
+                <PhoneContent {...props} />
+              </KeyboardShrinkGuard>
+            }
+          />
+          <Route
+            path="/app/blog/:slug"
+            element={
+              <KeyboardShrinkGuard className={`${styles.webApp} app-theme-root`} dataTheme={props.theme ?? undefined}>
+                <PhoneContent {...props} />
+              </KeyboardShrinkGuard>
             }
           />
           {/* /app 路徑:主要應用畫面本體(套 iPhone 外框,寬螢幕自動切桌面版佈局)。
@@ -415,6 +478,11 @@ function PublicTokenRoute() {
 // (Router context 內)呼叫。useParams() 的型別允許 handle/slug 回傳
 // undefined(即使路由命中時理論上一定有值),用 ?? '' 處理這個型別上的
 // 邊界情況,寫法對齊 PublicTokenRoute 的既有慣例。
+function BlogAuthorRoute() {
+  const { handle } = useParams<{ handle: string }>()
+  return <BlogAuthorPage handle={handle ?? ''} />
+}
+
 function BlogArticleRoute() {
   const { handle, slug } = useParams<{ handle: string; slug: string }>()
   return <BlogArticlePage handle={handle ?? ''} slug={slug ?? ''} />

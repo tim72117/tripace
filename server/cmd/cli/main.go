@@ -276,7 +276,7 @@ func buildResources(c *httpClient, apiURL string) []resource {
 			// 其餘動詞各自對應單一後端端點。
 			name: "blog-photo",
 			commands: []resourceCommand{
-				{verb: "upload", run: func(args []string) { cmdBlogPhotoUpload(c, args) }, usage: "tripace-cli blog-photo upload -file 路徑 -content-type image/jpeg [-skip-process] [-sync] [-note 文字]"},
+				{verb: "upload", run: func(args []string) { cmdBlogPhotoUpload(c, args) }, usage: "tripace-cli blog-photo upload -file 路徑 [-skip-process] [-sync] [-note 文字]"},
 				{verb: "list", run: func(args []string) { cmdBlogPhotoList(c) }, usage: "tripace-cli blog-photo list"},
 				{verb: "retry", run: func(args []string) { cmdBlogPhotoRetry(c, args) }, usage: "tripace-cli blog-photo retry -id 文字 [-sync]"},
 				{verb: "focal", run: func(args []string) { cmdBlogPhotoFocal(c, args) }, usage: "tripace-cli blog-photo focal -id 文字 -x 0.5 -y 0.5"},
@@ -1283,50 +1283,37 @@ func cmdBlogProfileGet(c *httpClient) {
 	output(res)
 }
 
-// cmdBlogPhotoUpload 是「上傳一張本機圖片」的複合動詞,依序完成
-// server/internal/api/blog_photo.go 開頭說明的步驟 1-2(簽發 pre-signed
-// URL→PUT 檔案),對應前端 PhotoManagerPage 實際發生的兩次獨立 API
-// 呼叫+一次 GCS 直傳。-content-type 不自動偵測(避免引入額外依賴或
-// 猜錯導致 GCS 簽章驗證失敗),要求呼叫端明確指定。
+// cmdBlogPhotoUpload 是「上傳一張本機圖片」的複合動詞:經後端上傳原圖
+// (POST /v1/blog/photos,見 server/internal/api/blog_photo.go
+// handleBlogPhotoOriginalUpload),再呼叫 complete 觸發處理。格式由後端依
+// 檔頭判斷,-content-type 已不需要(仍接受,但會被忽略,避免舊腳本壞掉)。
 //
 // -skip-process(2026-10 新增,實測正式環境批次上傳時發現的真實問題:
 // Cloud Run 預設只在處理 HTTP 請求期間分配 CPU,complete 觸發的背景
 // goroutine 在回應送出後幾乎拿不到 CPU,30 秒逾時內處理不完,短時間
-// 連續上傳多張更會疊加成 OOM。有這個旗標時只做步驟 1-2(簽發
-// URL→PUT 檔案),不呼叫 complete,讓呼叫端自行控制觸發背景處理的
-// 時間點與節奏——例如全部原圖上傳完後,再用 `blog-photo retry` 逐張、
-// 間隔幾秒觸發處理,避開一次性大量觸發的資源競爭)。
+// 連續上傳多張更會疊加成 OOM。有這個旗標時只上傳原圖、不呼叫 complete,
+// 讓呼叫端自行控制觸發背景處理的時間點與節奏——例如全部原圖上傳完後,
+// 再用 `blog-photo retry` 逐張、間隔幾秒觸發處理,避開一次性大量觸發的
+// 資源競爭)。
 func cmdBlogPhotoUpload(c *httpClient, args []string) {
 	fs := flag.NewFlagSet("blog-photo upload", flag.ExitOnError)
 	file := fs.String("file", "", "本機圖片檔案路徑（必填）")
-	contentType := fs.String("content-type", "", "圖片 MIME type（必填，例如 image/jpeg、image/png）")
-	skipProcess := fs.Bool("skip-process", false, "只上傳原圖(簽發 URL+PUT 檔案),不觸發處理(resize/產生縮圖);之後要處理時可用 `blog-photo retry -id` 逐張手動觸發")
+	_ = fs.String("content-type", "", "已不需要:格式由伺服器依檔頭判斷(仍接受此旗標以相容舊腳本,值會被忽略)")
+	skipProcess := fs.Bool("skip-process", false, "只上傳原圖,不觸發處理(resize/產生縮圖);之後要處理時可用 `blog-photo retry -id` 逐張手動觸發")
 	sync := fs.Bool("sync", false, "讓伺服器端在這次請求處理期間同步完成圖片處理(見 blog_photo.go handleBlogPhotoTriggerProcessing 的完整說明),不是丟進背景處理——根因是 Cloud Run 只在處理 HTTP 請求期間分配 CPU,背景處理容易因 CPU 被收回而卡住/逾時;加這個旗標讓 CLI 多等一次 round trip,換取處理期間確實有 CPU 可用、且能直接從回應知道這次處理是否成功。跟 -skip-process 互斥(skip-process 時完全不觸發處理,sync 無意義)")
 	note := fs.String("note", "", "選填,上傳當下順手標記這張圖實際拍的是什麼(例如「基山街入口」),之後查詢列表或配圖時方便辨認;也可以之後用 `blog-photo note -id` 單獨補/改")
 	_ = fs.Parse(args)
 	if *file == "" {
 		fatal("blog-photo upload 需要 -file")
 	}
-	if *contentType == "" {
-		fatal("blog-photo upload 需要 -content-type")
-	}
 
-	signed, err := c.blogPhotoUploadURL(*contentType, *note)
+	m, err := c.blogPhotoUpload(*file, *note)
 	if err != nil {
-		fatal("blog-photo upload: 簽發 upload URL 失敗: %v", err)
-	}
-	m, ok := signed.(map[string]any)
-	if !ok {
-		fatal("blog-photo upload: 預期的回應格式不符: %#v", signed)
+		fatal("blog-photo upload: 上傳原圖失敗: %v", err)
 	}
 	photoID, _ := m["photoId"].(string)
-	uploadURL, _ := m["uploadUrl"].(string)
-	if photoID == "" || uploadURL == "" {
-		fatal("blog-photo upload: 回應缺少 photoId 或 uploadUrl: %#v", m)
-	}
-
-	if err := blogPhotoPutFile(uploadURL, *contentType, *file); err != nil {
-		fatal("blog-photo upload: 上傳檔案失敗(photoId=%s,這筆記錄已建立但原圖從未真正寫入,不再需要的話可用 `blog-photo delete -id %s` 清除): %v", photoID, photoID, err)
+	if photoID == "" {
+		fatal("blog-photo upload: 回應缺少 photoId: %#v", m)
 	}
 
 	if *skipProcess {

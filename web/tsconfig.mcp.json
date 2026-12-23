@@ -1,0 +1,11 @@
+{
+  // MCP 服務(web/mcp/,Node 端執行)的型別檢查:npx tsc --noEmit -p tsconfig.mcp.json
+  // 它直接 import src/blog/articleTools.ts 等共用模組,所以沿用 tsconfig.json 的設定,只換掉 lib 與 include。
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "types": ["node"]
+  },
+  "include": ["mcp"]
+}

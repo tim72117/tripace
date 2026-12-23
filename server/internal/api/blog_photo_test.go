@@ -17,8 +17,11 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +48,8 @@ func newBlogPhotoFixture(t *testing.T) *blogPhotoFixture {
 
 	memStore := photoupload.NewMemoryObjectStore()
 	s.blogPhotoUploader = photoupload.NewForTest("test-bucket", memStore)
+	// 既有測試驗證的是「後端縮圖」流程,所以夾具預設開啟;前端縮圖(預設)的測試自行關閉。
+	s.blogPhotoServerResize = true
 
 	user, err := s.store.CreatePasswordUser("usr_blogger", "部落客測試員", "#8C7B6A", "blogger@example.com", "hash")
 	if err != nil {
@@ -691,4 +696,224 @@ func waitForPhotoStatus(t *testing.T, s *Server, photoID, wantStatus string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("等待 Status 變成 %q 逾時", wantStatus)
+}
+
+// putVariant 以原始位元組 PUT 衍生圖(請求內容不是 JSON,所以不走 doRequest)。
+func (f *blogPhotoFixture) putVariant(t *testing.T, photoID, kind string, data []byte, token string, wantStatus int) {
+	t.Helper()
+	req := httptest.NewRequest("PUT", "/v1/blog/photos/"+photoID+"/variants/"+kind, bytes.NewReader(data))
+	req.Header.Set("Content-Type", "image/jpeg")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	f.routes.ServeHTTP(rec, req)
+	if rec.Code != wantStatus {
+		t.Fatalf("PUT variants/%s → %d，預期 %d（body: %s）", kind, rec.Code, wantStatus, rec.Body.String())
+	}
+}
+
+func (f *blogPhotoFixture) newPhoto(t *testing.T) string {
+	t.Helper()
+	got := f.do(t, "POST", "/v1/blog/photos/upload-url", map[string]any{"contentType": "image/jpeg"}, http.StatusOK)
+	return got["photoId"].(string)
+}
+
+// TestBlogPhotoVariantUpload_前端縮圖三種尺寸都能存且記錄實際寬高 驗證前端上傳的
+// thumbnail / large / llm 都寫成 photo_variants,寬高是後端自己量的。
+func TestBlogPhotoVariantUpload_前端縮圖三種尺寸都能存且記錄實際寬高(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	f.srv.blogPhotoServerResize = false
+	photoID := f.newPhoto(t)
+
+	f.putVariant(t, photoID, "thumbnail", makeTestJPEGBytes(t, 400, 300), f.token, http.StatusOK)
+	f.putVariant(t, photoID, "large", makeTestJPEGBytes(t, 1600, 1200), f.token, http.StatusOK)
+	f.putVariant(t, photoID, "llm", makeTestJPEGBytes(t, 1024, 768), f.token, http.StatusOK)
+	// 重複上傳同一種視為已存在,不報錯。
+	f.putVariant(t, photoID, "llm", makeTestJPEGBytes(t, 1024, 768), f.token, http.StatusOK)
+
+	photo, err := f.srv.store.GetUploadedPhoto(photoID)
+	if err != nil {
+		t.Fatalf("GetUploadedPhoto: %v", err)
+	}
+	dims := map[string][2]int{}
+	for _, v := range photo.Variants {
+		dims[v.Kind] = [2]int{v.Width, v.Height}
+	}
+	if len(dims) != 3 || dims["llm"] != [2]int{1024, 768} || dims["thumbnail"] != [2]int{400, 300} {
+		t.Fatalf("variant 寬高不符,got %v", dims)
+	}
+}
+
+func TestBlogPhotoVariantUpload_拒絕不合法的請求(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	photoID := f.newPhoto(t)
+
+	f.putVariant(t, photoID, "huge", makeTestJPEGBytes(t, 100, 100), f.token, http.StatusBadRequest)             // 不認得的 kind
+	f.putVariant(t, photoID, "llm", []byte("not a jpeg"), f.token, http.StatusBadRequest)                        // 不是 JPEG
+	f.putVariant(t, photoID, "thumbnail", makeTestJPEGBytes(t, 1200, 900), f.token, http.StatusBadRequest)       // 對 thumbnail 太大
+	f.putVariant(t, photoID, "llm", makeTestJPEGBytes(t, 100, 100), "", http.StatusUnauthorized)                 // 未登入
+	f.putVariant(t, "pho_not_exist", "llm", makeTestJPEGBytes(t, 100, 100), f.token, http.StatusNotFound)        // 不存在
+	other, err := f.srv.store.CreateUploadedPhoto("usr_someone_else", "https://storage.googleapis.com/test-bucket/user-uploads/usr_someone_else/abc.jpg", "")
+	if err != nil {
+		t.Fatalf("CreateUploadedPhoto: %v", err)
+	}
+	f.putVariant(t, other.ID, "llm", makeTestJPEGBytes(t, 100, 100), f.token, http.StatusNotFound) // 別人的圖
+}
+
+// TestBlogPhotoComplete_後端縮圖關閉時只檢查前端縮圖是否齊全 驗證預設(旗標關閉)行為:
+// 缺 large 回 409,補齊 thumbnail+large 後標成 ready(llm 選填),retry 回 409。
+func TestBlogPhotoComplete_後端縮圖關閉時只檢查前端縮圖是否齊全(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	f.srv.blogPhotoServerResize = false
+	photoID := f.newPhoto(t)
+
+	f.do(t, "POST", "/v1/blog/photos/"+photoID+"/complete", nil, http.StatusConflict)
+	f.putVariant(t, photoID, "thumbnail", makeTestJPEGBytes(t, 400, 300), f.token, http.StatusOK)
+	f.do(t, "POST", "/v1/blog/photos/"+photoID+"/complete", nil, http.StatusConflict)
+	f.putVariant(t, photoID, "large", makeTestJPEGBytes(t, 1600, 1200), f.token, http.StatusOK)
+
+	got := f.do(t, "POST", "/v1/blog/photos/"+photoID+"/complete", nil, http.StatusOK)
+	if got["status"] != "ready" {
+		t.Fatalf("應回 ready,got %v", got)
+	}
+	photo, _ := f.srv.store.GetUploadedPhoto(photoID)
+	if photo.Status != "ready" {
+		t.Fatalf("Status 應為 ready,got %q", photo.Status)
+	}
+	f.do(t, "POST", "/v1/blog/photos/"+photoID+"/retry", nil, http.StatusConflict)
+}
+
+// postOriginal 以 multipart 呼叫 POST /v1/blog/photos。parts 依序寫入:key 為 "file" 的
+// 寫成檔案欄位,其餘寫成一般欄位。token 為空字串時不帶 Authorization。
+func (f *blogPhotoFixture) postOriginal(t *testing.T, parts [][2]string, token string, wantStatus int) map[string]any {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for _, p := range parts {
+		var w io.Writer
+		var err error
+		if p[0] == "file" {
+			w, err = mw.CreateFormFile("file", "photo.jpg")
+		} else {
+			w, err = mw.CreateFormField(p[0])
+		}
+		if err != nil {
+			t.Fatalf("建立 multipart 欄位: %v", err)
+		}
+		_, _ = w.Write([]byte(p[1]))
+	}
+	_ = mw.Close()
+	req := httptest.NewRequest("POST", "/v1/blog/photos", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	f.routes.ServeHTTP(rec, req)
+	if rec.Code != wantStatus {
+		t.Fatalf("POST /v1/blog/photos → %d,預期 %d(body: %s)", rec.Code, wantStatus, rec.Body.String())
+	}
+	var got map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	return got
+}
+
+// TestBlogPhotoOriginalUpload_經後端上傳原圖建立pending記錄 驗證原圖寫進 GCS(依檔頭決定
+// 副檔名)、建立帶 note 的 pending 記錄,之後前端縮圖 + complete 流程照常可用。
+func TestBlogPhotoOriginalUpload_經後端上傳原圖建立pending記錄(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	f.srv.blogPhotoServerResize = false
+	original := string(makeTestJPEGBytes(t, 2000, 1500))
+
+	got := f.postOriginal(t, [][2]string{{"note", "京都清水寺"}, {"file", original}}, f.token, http.StatusOK)
+	photoID, _ := got["photoId"].(string)
+	publicURL, _ := got["publicUrl"].(string)
+	if photoID == "" || publicURL == "" {
+		t.Fatalf("回應應包含 photoId 與 publicUrl,got %v", got)
+	}
+	objectName := publicURLToObjectName(t, publicURL)
+	if !strings.HasPrefix(objectName, "user-uploads/"+f.userID+"/") || !strings.HasSuffix(objectName, ".jpg") {
+		t.Fatalf("物件路徑不符: %q", objectName)
+	}
+	if string(f.store.Objects[objectName]) != original {
+		t.Fatalf("GCS 內容與上傳的原圖不符")
+	}
+	photo, err := f.srv.store.GetUploadedPhoto(photoID)
+	if err != nil {
+		t.Fatalf("GetUploadedPhoto: %v", err)
+	}
+	if photo.OwnerID != f.userID || photo.Status != "pending" || photo.Note != "京都清水寺" || photo.OriginalURL != publicURL {
+		t.Fatalf("記錄內容不符: %+v", photo)
+	}
+
+	f.putVariant(t, photoID, "thumbnail", makeTestJPEGBytes(t, 400, 300), f.token, http.StatusOK)
+	f.putVariant(t, photoID, "large", makeTestJPEGBytes(t, 1600, 1200), f.token, http.StatusOK)
+	if got := f.do(t, "POST", "/v1/blog/photos/"+photoID+"/complete", nil, http.StatusOK); got["status"] != "ready" {
+		t.Fatalf("complete 應回 ready,got %v", got)
+	}
+}
+
+// TestBlogPhotoOriginalUpload_HEIC依檔頭存成heic 驗證 HEIC 原圖可上傳、副檔名依檔頭決定。
+func TestBlogPhotoOriginalUpload_HEIC依檔頭存成heic(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	got := f.postOriginal(t, [][2]string{{"file", "\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic-body"}}, f.token, http.StatusOK)
+	if name := publicURLToObjectName(t, got["publicUrl"].(string)); !strings.HasSuffix(name, ".heic") {
+		t.Fatalf("HEIC 應存成 .heic,got %q", name)
+	}
+}
+
+// TestBlogPhotoOriginalUpload_拒絕不合法的請求 驗證未登入、格式不符、缺檔案、非 multipart
+// 都被拒絕,且不會留下 GCS 物件或資料庫記錄。
+func TestBlogPhotoOriginalUpload_拒絕不合法的請求(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	jpg := string(makeTestJPEGBytes(t, 100, 100))
+
+	f.postOriginal(t, [][2]string{{"file", jpg}}, "", http.StatusUnauthorized)
+	f.postOriginal(t, [][2]string{{"file", "<svg xmlns='http://www.w3.org/2000/svg'/>"}}, f.token, http.StatusBadRequest)
+	f.postOriginal(t, [][2]string{{"note", "只有備註"}}, f.token, http.StatusBadRequest)
+	f.postOriginal(t, [][2]string{{"note", strings.Repeat("長", 2000)}, {"file", jpg}}, f.token, http.StatusBadRequest)
+	// 第二個檔案欄位被拒絕時,第一張已寫入的原圖要清掉。
+	f.postOriginal(t, [][2]string{{"file", jpg}, {"file", jpg}}, f.token, http.StatusBadRequest)
+	f.do(t, "POST", "/v1/blog/photos", map[string]any{"contentType": "image/jpeg"}, http.StatusBadRequest)
+
+	if len(f.store.Objects) != 0 {
+		t.Fatalf("被拒絕的請求不該留下 GCS 物件: %v", f.store.Objects)
+	}
+	photos, err := f.srv.store.ListUploadedPhotosByOwner(f.userID)
+	if err != nil {
+		t.Fatalf("ListUploadedPhotosByOwner: %v", err)
+	}
+	if len(photos) != 0 {
+		t.Fatalf("被拒絕的請求不該建立記錄,got %d 筆", len(photos))
+	}
+}
+
+// TestBlogPhotoOriginalUpload_超過大小上限回413 驗證原圖超過 25MB 時回 413、不留下物件。
+func TestBlogPhotoOriginalUpload_超過大小上限回413(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	big := "\xff\xd8\xff" + strings.Repeat("x", originalUploadMaxBytes)
+	f.postOriginal(t, [][2]string{{"file", big}}, f.token, http.StatusRequestEntityTooLarge)
+	if len(f.store.Objects) != 0 {
+		t.Fatalf("超過上限不該留下物件")
+	}
+}
+
+// TestBlogPhotoOriginalUpload_GCS寫入失敗回500且不建立記錄 驗證儲存失敗時不會建立卡在
+// pending 的記錄;未設定 bucket 時回 503。
+func TestBlogPhotoOriginalUpload_GCS寫入失敗回500且不建立記錄(t *testing.T) {
+	f := newBlogPhotoFixture(t)
+	jpg := string(makeTestJPEGBytes(t, 100, 100))
+	f.store.WriteErr = fmt.Errorf("gcs down: bucket secret-bucket")
+	resp := f.postOriginal(t, [][2]string{{"file", jpg}}, f.token, http.StatusInternalServerError)
+	if b, _ := json.Marshal(resp); strings.Contains(string(b), "secret-bucket") {
+		t.Fatalf("內部錯誤不該回給使用者: %s", b)
+	}
+	photos, _ := f.srv.store.ListUploadedPhotosByOwner(f.userID)
+	if len(photos) != 0 {
+		t.Fatalf("GCS 寫入失敗不該建立記錄,got %d 筆", len(photos))
+	}
+
+	f.srv.blogPhotoUploader = photoupload.NewForTest("", photoupload.NewMemoryObjectStore())
+	f.postOriginal(t, [][2]string{{"file", jpg}}, f.token, http.StatusServiceUnavailable)
 }

@@ -1,9 +1,12 @@
 package photoupload
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // TestNew_未設定Bucket時回傳可用但功能降級的SignedUploader——對齊
@@ -186,5 +189,73 @@ func TestSignUploadURL_簽發失敗時回傳錯誤(t *testing.T) {
 
 	if _, err := u.SignUploadURL("usr_abc", "image/jpeg"); err == nil {
 		t.Fatalf("預期簽發失敗時回傳錯誤,卻成功了")
+	}
+}
+
+// TestUploadOriginal_串流寫入且副檔名依格式 驗證經後端上傳原圖寫到
+// user-uploads/{owner}/{隨機id}{副檔名},公開網址可反查回同一個物件。
+func TestUploadOriginal_串流寫入且副檔名依格式(t *testing.T) {
+	store := NewMemoryObjectStore()
+	u := NewForTest("test-bucket", store)
+
+	data := []byte("fake-heic-bytes")
+	publicURL, objectName, err := u.UploadOriginal(context.Background(), "usr_abc", "image/heic", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("UploadOriginal: %v", err)
+	}
+	if !strings.HasPrefix(objectName, "user-uploads/usr_abc/") || !strings.HasSuffix(objectName, ".heic") {
+		t.Fatalf("物件路徑不符: %q", objectName)
+	}
+	if string(store.Objects[objectName]) != string(data) {
+		t.Fatalf("寫入內容不符")
+	}
+	got, err := u.DownloadOriginal(context.Background(), publicURL)
+	if err != nil || string(got) != string(data) {
+		t.Fatalf("公開網址反查失敗: %v", err)
+	}
+
+	if err := u.DeleteObject(context.Background(), objectName); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+	if err := u.DeleteObject(context.Background(), objectName); err != nil {
+		t.Fatalf("DeleteObject 應冪等: %v", err)
+	}
+}
+
+// TestUploadOriginal_來源讀取失敗不留下物件 驗證讀到一半失敗(例如超過大小上限)時
+// 回傳錯誤、不留下截斷的物件;未設定 bucket 時回 ErrNoBucket。
+func TestUploadOriginal_來源讀取失敗不留下物件(t *testing.T) {
+	store := NewMemoryObjectStore()
+	u := NewForTest("test-bucket", store)
+
+	if _, _, err := u.UploadOriginal(context.Background(), "usr_abc", "image/jpeg", iotest.ErrReader(errors.New("boom"))); err == nil {
+		t.Fatalf("來源讀取失敗應回傳錯誤")
+	}
+	if len(store.Objects) != 0 {
+		t.Fatalf("不該留下物件: %v", store.Objects)
+	}
+
+	noBucket := NewForTest("", NewMemoryObjectStore())
+	if _, _, err := noBucket.UploadOriginal(context.Background(), "usr_abc", "image/jpeg", bytes.NewReader(nil)); !errors.Is(err, ErrNoBucket) {
+		t.Fatalf("未設定 bucket 應回 ErrNoBucket,got %v", err)
+	}
+}
+
+func TestSniffOriginalContentType(t *testing.T) {
+	cases := map[string]string{
+		"\xff\xd8\xff\xe0rest-of-jpeg":             "image/jpeg",
+		"\x89PNG\r\n\x1a\nrest":                    "image/png",
+		"RIFF\x00\x00\x00\x00WEBPVP8 ":             "image/webp",
+		"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00": "image/heic",
+		"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00": "image/heif",
+		"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00": "",
+		"GIF89a-not-allowed":                       "",
+		"<svg xmlns=":                              "",
+		"\xff\xd8":                                 "",
+	}
+	for head, want := range cases {
+		if got := SniffOriginalContentType([]byte(head)); got != want {
+			t.Errorf("SniffOriginalContentType(%q) = %q, want %q", head, got, want)
+		}
 	}
 }

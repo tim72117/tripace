@@ -2,6 +2,61 @@
 
 本專案先前未維護 CHANGELOG，此檔案從 v0.2.0 開始記錄——之前版本（v0.0.1、v0.1.0、v0.1.1）的異動請直接查對應 tag 的 commit 歷史，不回溯補寫。
 
+## v0.53.0 — 2026-12-23
+
+部落格:文章編輯器與公開頁、前端產生縮圖並經後端上傳原圖、圖片 AI 辨識與文章 AI 協助撰寫,以及讓 Claude 等 MCP 用戶端編寫文章的 MCP 服務(本機 stdio 與遠端 HTTP + OAuth)。React 升級到 19。**有破壞性變更**(見下方清單)。部落格相關功能預設都由 feature flag 關閉。
+
+### 破壞性變更
+
+- 前端 `api.createPhotoUploadURL` 移除,改用 `api.uploadPhotoOriginal(cfg, file, note)`(`POST /v1/blog/photos`,multipart,後端寫 GCS)。後端舊的 `POST /v1/blog/photos/upload-url` 保留。
+- `tripace-cli blog-photo upload` 改走 `POST /v1/blog/photos`;`-content-type` 仍可傳但不再使用(格式改由後端依檔頭判斷)。CLI 內部的 `blogPhotoUploadURL`、`blogPhotoPutFile` 移除。
+- `auth.Signer.Verify` 拒絕帶 `aud` 的 token(遠端 MCP 的 access token 只能用 `VerifyAudience` 驗證);一般登入 token 不受影響。
+- 「路徑編輯器(試做)」`web/src/demo/RouteEditor.tsx` 與 `VITE_FEATURE_DEMO_ROUTE_EDITOR` 移除,介面已搬成部落格文章編輯器(`web/src/blog/ArticleEditor.tsx`)。
+- React 18 → 19(`react`、`react-dom`、`@types/react*`),`@onagent/bridge` 0.2 → 0.3。
+
+### 新增
+
+- **文章編輯器**(`/app/blog`、`/app/blog/:slug`,`VITE_FEATURE_BLOG` / `VITE_FEATURE_BLOG_EDITOR`):對齊 `ThemePageContent` 的段落(小標、重點句、引言、小字)、單圖(欄寬/寬版/滿版、左右繞排、疊字)、圖組(grid、row、split)、封面圖、色票;存草稿、發布、刪除文章;手機版部落格疊層;切到部落格時用 React `Activity` 暫停規劃端(地圖與規劃 AI 面板)。
+- **本機草稿**(`blog/draftStore.ts`,IndexedDB):未存檔的修改與還沒上傳的圖片保留在瀏覽器,重新整理後詢問是否還原;頁內確認對話框 `components/ConfirmDialog.tsx`。
+- **公開頁**:作者頁 `/u/:handle`(`GET /v1/blog/{handle}`)、部落格首頁 `/blog`(`GET /v1/blog-index`);公開文章帶真實作者與發布時間;handle 保留字。
+- **文章 API**:`GET/POST /v1/blog/articles`、`GET/PUT/DELETE /v1/blog/articles/{slug}`、`PATCH /v1/blog/articles/{slug}/publish`。`content_pages` 新增 `title`、`published_at` 欄位(AutoMigrate 自動加上)。
+- **圖片**:選檔後前端產生 thumbnail(400)/ llm(1024)/ large(1600)縮圖先預覽,按上傳才送出;原圖經後端 `POST /v1/blog/photos` 串流寫進 GCS(依檔頭判斷 JPEG/PNG/WebP/HEIC/HEIF,上限 25MB,失敗不留物件),縮圖用 `PUT /v1/blog/photos/{photoId}/variants/{kind}`。還沒上傳的圖也能放進文章,按「儲存」時一起上傳。
+- **圖片 AI 辨識**(`VITE_FEATURE_BLOG_PHOTO_RECOGNITION`,onagent app blog-image-note):llm 縮圖辨識後存成備註。
+- **文章 AI 協助撰寫**(`VITE_FEATURE_BLOG_ARTICLE_AI`,onagent app blog-article-writer):編輯器側欄依概略內容與圖片備註排出章節;工具定義在 `web/tools/blog-article/`,實作 `blog/articleTools.ts`。
+- **即時草稿**(`blog_live_drafts` 表,`GET/PUT/DELETE /v1/blog/live-drafts/{key}`,有版本號):網頁編輯器與 MCP 共用的未存檔狀態;編輯器每 2 秒同步(`VITE_FEATURE_BLOG_MCP_SYNC`),MCP 的修改即時出現且可復原。
+- **MCP 服務**(`web/mcp/blog-article/`):跟網頁 AI 同一套編輯工具,外加 `view_photos`(看圖)、`set_photo_note`(存備註)。
+  - 本機 stdio:`npm run mcp:blog-article`,讀 tripace-cli 登入。
+  - 遠端 Streamable HTTP:`npm run mcp:blog-article:http`(`Dockerfile.mcp`、`.github/workflows/deploy-mcp.yml` 部署成 Cloud Run `tripace-mcp`),無狀態,文章工具帶 `slug`。
+- **OAuth 2.1 授權伺服器**(`internal/api/oauth.go`,MCP 授權規格 2025-11-25):RFC 9728/8414 描述檔、動態註冊、PKCE S256 授權碼、可輪替的 refresh token(重放時整組作廢)、核准頁 `/oauth/consent`;`/mcp` 驗證 token 後轉接到 `MCP_UPSTREAM_URL`。MCP token 的 audience 是 `<OAUTH_ISSUER>/mcp`,只能打部落格那幾支 API(文章讀寫、照片清單與備註、即時草稿),不能碰行程、帳號、發布或刪除。新增 `oauth_clients`、`oauth_auth_requests`、`oauth_refresh_tokens` 表;授權碼與 refresh token 只存雜湊。
+
+### 變更
+
+- 編輯器正文圖片改用 `srcset`(thumbnail + large),不再把 400px 縮圖放大到欄寬。
+- 部署:`deploy-cloudrun.yml` 帶 `OAUTH_ISSUER=https://tripace.io` 與 `MCP_UPSTREAM_URL`(repository variable);正式環境沒設 `OAUTH_ISSUER` 時 OAuth 與 `/mcp` 回 503。
+- `/oauth/consent`、`/cli-auth` 回應 `X-Frame-Options: DENY` 與 `frame-ancestors 'none'`。
+- 移除地圖「尚未實作」提示條。
+
+### 修正
+
+- 編輯器出現「還原本機草稿」提示時即時同步不再暫停(之前重新整理後 MCP 的修改進不來)。
+- 殘留的舊版 PWA service worker 攔截 `/oauth/authorize` 時,前端卸載它後重新載入一次(`home/ServerRouteReload.tsx`)。
+- 授權碼在 client_id、redirect_uri、PKCE 都比對通過後才標記已用。
+- 上傳原圖失敗時不再把內部錯誤訊息回給使用者。
+
+### 部署前要做
+
+- 建立 Cloud Run `tripace-mcp`(跑 `deploy-mcp.yml`),把網址設成 repository variable `MCP_UPSTREAM_URL`,再部署主服務。
+- `BLOG_PHOTO_UPLOAD_BUCKET` 需公開可讀(縮圖直接用 GCS 網址顯示);主服務的執行身分要能寫這個 bucket。
+
+### 已知限制
+
+- HEIC 前端還不能產生縮圖;後端接受 HEIC 原圖,但伺服器端也無法解碼。
+- OAuth 只支援動態註冊(DCR),還沒有 Client ID Metadata Document;沒有「已連結的應用程式」管理與撤銷頁面;過期的授權資料不會清除。
+- refresh token 輪替沒有寬限期,同一個 token 被重送兩次(重試或併發)就要重新授權。
+- 遠端 MCP 服務會帶使用者的 token 呼叫主服務的部落格 API(兩者視為同一個資源,主服務以允許清單限制範圍),不是另發內部 token。
+- 圖組 `sizes` 一律以 960px 計,小格子也會下載 large。
+- MCP 不能上傳圖片、不能設封面與色票,也不能加站點卡片與捲動時間軸。
+
 ## v0.52.0 — 2026-10-29
 
 3D 小島統一成真實尺寸(1 格 = 1 m)、加入大型場景框架(場景資料檔、烘焙、世界格子、BatchedMesh、串流與 LOD、陰影跟著鏡頭、效能調節器);CLI 登入完成頁改成置中版面並顯示真正的結果。**有破壞性變更**(見下方清單)。

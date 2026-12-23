@@ -1,0 +1,18 @@
+# 遠端 MCP 服務(web/mcp/blog-article/httpMain.ts)的映像,部署成獨立的 Cloud Run 服務
+# tripace-mcp,由主服務 tripace-server 的 /mcp 轉接過來(見 server/internal/api/oauth.go)。
+#
+# MCP 工具直接沿用網頁編輯器的 TypeScript 原始碼(web/src/blog/articleTools.ts 等)與
+# web/tools/ 的工具定義,所以這裡複製整個 web 原始碼並用 tsx 執行,不另外打包。
+# tsx、yaml、MCP SDK 目前是 devDependencies,所以 npm ci 不能加 --omit=dev。
+FROM node:22-alpine
+WORKDIR /web
+RUN npm install -g npm@12.2.0
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/mcp ./mcp
+COPY web/src ./src
+COPY web/tools ./tools
+COPY web/tsconfig*.json ./
+ENV NODE_ENV=production
+# Cloud Run 會設定 PORT;TRIPACE_API_URL 由部署時指定(主服務網址)。
+CMD ["npx", "tsx", "mcp/blog-article/httpMain.ts"]

@@ -1,0 +1,75 @@
+name: Deploy MCP service to Cloud Run
+
+# 遠端 MCP 服務(Dockerfile.mcp)部署成獨立的 Cloud Run 服務 tripace-mcp。
+# 對外不直接公開網址給使用者:使用者連的是 https://tripace.io/mcp,由主服務
+# tripace-server 驗證 OAuth token 後轉接過來(主服務的 MCP_UPSTREAM_URL 指向這個服務)。
+#
+# 第一次部署完成後:
+#   1. 把這裡 Show URL 步驟印出的網址設成 GitHub repository variable MCP_UPSTREAM_URL。
+#   2. 重新部署主服務(deploy-cloudrun.yml),讓 tripace-server 帶上 MCP_UPSTREAM_URL。
+#
+# 只支援手動觸發:MCP 工具與網頁編輯器共用程式碼,兩邊版本要一起確認過再上。
+on:
+  workflow_dispatch:
+    inputs:
+      skip_build:
+        description: '只部署不重新 build（使用現有 latest image）'
+        type: boolean
+        default: false
+
+env:
+  GCP_PROJECT_ID: "shuttle-045094509"
+  CLOUD_RUN_SERVICE: "tripace-mcp"
+  CLOUD_RUN_REGION: "asia-east1"
+  IMAGE: "asia-east1-docker.pkg.dev/shuttle-045094509/cloud-run-source-deploy/tripace-mcp"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Configure Docker for Artifact Registry
+        if: github.event.inputs.skip_build != 'true'
+        run: gcloud auth configure-docker asia-east1-docker.pkg.dev --quiet
+
+      - name: Build and push
+        if: github.event.inputs.skip_build != 'true'
+        run: |
+          docker build -f Dockerfile.mcp \
+            -t ${{ env.IMAGE }}:${{ github.sha }} \
+            -t ${{ env.IMAGE }}:latest .
+          docker push ${{ env.IMAGE }}:${{ github.sha }}
+          docker push ${{ env.IMAGE }}:latest
+
+      # --allow-unauthenticated:Cloud Run 層不做 IAM 驗證,改由應用層把關——沒帶 Bearer 一律 401,
+      # 帶了 token 也只是轉呼叫主服務的部落格 API,權限檢查都在主服務。
+      - name: Deploy
+        run: |
+          gcloud run deploy ${{ env.CLOUD_RUN_SERVICE }} \
+            --image=${{ env.IMAGE }}:${{ github.event.inputs.skip_build == 'true' && 'latest' || github.sha }} \
+            --region=${{ env.CLOUD_RUN_REGION }} \
+            --allow-unauthenticated \
+            --memory=512Mi \
+            --update-env-vars="TRIPACE_API_URL=https://tripace.io" \
+            --quiet
+
+      - name: Show Cloud Run URL
+        run: |
+          URL=$(gcloud run services describe ${{ env.CLOUD_RUN_SERVICE }} \
+            --region ${{ env.CLOUD_RUN_REGION }} \
+            --format 'value(status.url)')
+          echo "### 部署完成" >> "$GITHUB_STEP_SUMMARY"
+          echo "URL: $URL(設成 repository variable MCP_UPSTREAM_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "$URL"
